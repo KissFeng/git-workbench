@@ -36,10 +36,10 @@ Pass `--codex`, `--antigravity`, `--all`, or `--ref <tag>` to override auto-dete
 
 ### Manual install
 
-**Codex desktop** (from GitHub [v0.10.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.10.0)):
+**Codex desktop** (from GitHub [v0.11.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.11.0)):
 
 ```sh
-codex plugin marketplace add KissFeng/git-workbench --ref v0.10.0
+codex plugin marketplace add KissFeng/git-workbench --ref v0.11.0
 codex plugin add codex-git-workbench@kissfeng-git-tools
 ```
 
@@ -63,7 +63,7 @@ You can also install from a local clone (`orca plugin install /path/to/git-workb
   - **Orca settings (`Settings → Plugins → Git Workbench`):**
     - `remoteDiscovery` (default `true`): discover repositories and worktrees across paired Orca environments.
     - `scanNestedRepos` (default `true`): scan up to 2 directory levels inside local folder workspaces for nested Git repositories.
-    - `sshHostMap` (default empty): map environment names to `~/.ssh/config` `Host` aliases (format `env-a=ssh-alias-a,env-b=ssh-alias-b` or JSON `{"env-a":"ssh-alias-a"}`). Exact alias matches in `~/.ssh/config` are detected automatically; unmapped remote environments still show their repository list and display setup guidance when opened.
+    - `sshHostMap` (default empty): map environment names to `~/.ssh/config` `Host` aliases (format `env-a=ssh-alias-a,env-b=ssh-alias-b` or JSON `{"env-a":"ssh-alias-a"}`). Recursive `Include` files and unique non-loopback matches via `ssh -G` are detected automatically; unmapped remote environments still show their repository list and provide an interactive test-and-save SSH card. Remote SSH sessions reuse `ControlMaster` sockets on macOS/Linux (max 6 concurrent per host, 20s failure cooldown) and cache the remote login shell `PATH` for Git hooks.
 
 You can look up saved projects and worktrees or open another checkout from the repository picker.
 

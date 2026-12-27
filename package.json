@@ -1,6 +1,6 @@
 {
   "name": "git-workbench",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "description": "Local Git workbench for Codex desktop and Antigravity 2.0. Review diffs, stage changes, and manage commits, branches, and worktrees. · 面向 Codex 桌面端和 Antigravity 2.0 的本地 Git 工作台，支持查看差异、暂存更改，以及管理提交、分支和工作树。",
   "license": "MIT",

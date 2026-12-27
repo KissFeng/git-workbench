@@ -36,10 +36,10 @@ irm https://raw.githubusercontent.com/KissFeng/git-workbench/main/install.ps1 | 
 
 ### 手动安装
 
-**Codex 桌面端**（从 GitHub 安装 [v0.10.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.10.0)）：
+**Codex 桌面端**（从 GitHub 安装 [v0.11.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.11.0)）：
 
 ```sh
-codex plugin marketplace add KissFeng/git-workbench --ref v0.10.0
+codex plugin marketplace add KissFeng/git-workbench --ref v0.11.0
 codex plugin add codex-git-workbench@kissfeng-git-tools
 ```
 
@@ -63,7 +63,7 @@ orca plugin install KissFeng/git-workbench
   - **Orca 设置项（`设置 → 插件 → Git Workbench`）：**
     - `remoteDiscovery`（默认 `true`）：自动通过 `orca` CLI 发现配对 Orca 环境中的仓库与工作树。
     - `scanNestedRepos`（默认 `true`）：自动扫描本机 `folder` 工作区下最多 2 层目录中的嵌套 Git 仓库。
-    - `sshHostMap`（默认空）：配置环境名到 `~/.ssh/config` 中 `Host` 别名的映射（格式 `env-a=ssh-alias-a,env-b=ssh-alias-b` 或 JSON `{"env-a":"ssh-alias-a"}`）。若 `~/.ssh/config` 存在完全同名别名会自动匹配；未配置别名的远程环境仍正常展示仓库列表，并在点击时提示配置方法。
+    - `sshHostMap`（默认空）：配置环境名到 `~/.ssh/config` 中 `Host` 别名的映射（格式 `env-a=ssh-alias-a,env-b=ssh-alias-b` 或 JSON `{"env-a":"ssh-alias-a"}`）。支持递归解析 `Include` 子文件并通过 `ssh -G` 自动唯一匹配非回环地址；未配置别名的远程环境仍正常展示仓库列表，并在点击时提供可测试与保存的交互式 SSH 配置卡。macOS/Linux 上远程 SSH 默认启用 `ControlMaster` 长连接复用（单机并发上限 6、20s 失败熔断）并惰性缓存远端登录 Shell `PATH` 以兼容 Git hooks。
 
 也可以从仓库选择器查找已保存的项目和工作树，或打开其他工作副本。
 

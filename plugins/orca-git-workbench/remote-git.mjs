@@ -1,12 +1,35 @@
-// Safe SSH-backed Git execution layer for remote Orca environments.
+// Safe SSH-backed Git execution layer with ControlMaster reuse, concurrency limit, circuit breaker, ssh -G resolution, and remote PATH cache.
 import { execFile } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createLastingCache } from './lasting-cache.mjs';
 import {
   buildMissingSshAliasMessage,
   buildRemoteUnsupportedMessage,
+  diagnoseSshError,
   encodeRemoteCheckout,
+  extractEnvironmentMatchInfo,
+  isValidHostName,
   isValidSshAlias,
+  mergeSshHostMap,
+  parseSshGOutput,
+  readPluginSettings,
   shellQuote,
+  SSH_HOST_MAP_OVERRIDES_KEY,
 } from './remote-config.mjs';
+
+export const MAX_SSH_SESSIONS = 6;
+export const SSH_FAILURE_COOLDOWN_MS = 20_000;
+const SSH_TEST_TIMEOUT_MS = 8_000;
+const SSH_G_CACHE_TTL_MS = 5 * 60_000;
+const SSH_G_CONCURRENCY = 4;
+const REMOTE_PATH_SUCCESS_TTL_MS = 30 * 60_000;
+const REMOTE_PATH_FAILURE_TTL_MS = 5 * 60_000;
+const REMOTE_PATH_TIMEOUT_MS = 5_000;
+const ENV_LIST_CACHE_TTL_MS = 60_000;
+const PATH_MARKER_START = '<gw-path>';
+const PATH_MARKER_END = '</gw-path>';
 
 const MAX_BUFFER = 16 * 1024 * 1024;
 const MAX_VIEW_BYTES = 512 * 1024;
@@ -19,9 +42,248 @@ const UNSUPPORTED_OPERATION_ACTIONS = new Set([
   'init', 'clone', 'createWorktree', 'removeWorktree', 'moveWorktreeChanges', 'conflictResolve',
 ]);
 
-function defaultRunSsh(alias, remoteCommand, { input, timeout = 15000 } = {}) {
+// Per-host concurrency queues, circuit breaker states, ssh -G cache, and remote login PATH cache.
+const hostQueues = new Map();
+const hostCircuitState = new Map();
+const sshGCache = new Map();
+const remotePathCache = new Map();
+const remotePathPending = new Map();
+let envListCacheByCli = new Map();
+
+function defaultRunCli(command, args, { timeout = 4000 } = {}) {
   return new Promise((resolve, reject) => {
-    const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', alias, remoteCommand];
+    execFile(command, args, { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout }, (error, stdout, stderr) => {
+      if (error) reject(Object.assign(error, { stdout, stderr }));
+      else resolve({ stdout, stderr });
+    });
+  });
+}
+
+export function buildSshBaseArgs({
+  alias,
+  connectTimeout = 5,
+  platform = process.platform,
+  sshDir = join(homedir(), '.ssh'),
+  noMux = Boolean(process.env.GIT_WORKBENCH_SSH_NO_MUX),
+} = {}) {
+  const args = ['-o', 'BatchMode=yes', '-o', `ConnectTimeout=${connectTimeout}`];
+  if (platform !== 'win32' && !noMux && sshDir) {
+    let dirReady = true;
+    try {
+      mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+    } catch {
+      dirReady = false;
+    }
+    if (dirReady) {
+      args.push(
+        '-o', 'ControlMaster=auto',
+        '-o', `ControlPath=${join(sshDir, 'gw-%C')}`,
+        '-o', 'ControlPersist=300',
+        '-o', 'ServerAliveInterval=20',
+        '-o', 'ServerAliveCountMax=3',
+      );
+    }
+  }
+  args.push('--', alias);
+  return args;
+}
+
+export function clearSshCircuitBreaker(alias) {
+  if (alias) hostCircuitState.delete(alias);
+  else hostCircuitState.clear();
+}
+
+export function clearSshGCache() {
+  sshGCache.clear();
+}
+
+export function clearRemotePathCache(alias) {
+  if (alias) {
+    remotePathCache.delete(alias);
+    remotePathPending.delete(alias);
+  } else {
+    remotePathCache.clear();
+    remotePathPending.clear();
+  }
+}
+
+export function clearEnvironmentEndpointsCache() {
+  for (const cache of envListCacheByCli.values()) cache.clear();
+  envListCacheByCli.clear();
+}
+
+function getEnvListCache(orcaCli, runCli, timeoutMs) {
+  const key = orcaCli;
+  let entry = envListCacheByCli.get(key);
+  if (!entry || runCli !== defaultRunCli) {
+    const cache = createLastingCache(ENV_LIST_CACHE_TTL_MS, async () => {
+      const { stdout } = await runCli(orcaCli, ['environment', 'list', '--json'], { timeout: timeoutMs });
+      const parsed = JSON.parse(stdout);
+      const list = parsed?.result?.environments ?? parsed?.environments;
+      const infoMap = new Map();
+      if (Array.isArray(list)) {
+        for (const env of list) {
+          const info = extractEnvironmentMatchInfo(env);
+          if (info) infoMap.set(info.name, info);
+        }
+      }
+      return infoMap;
+    });
+    if (runCli === defaultRunCli) {
+      envListCacheByCli.set(key, cache);
+    }
+    return cache;
+  }
+  return entry;
+}
+
+export async function listEnvironmentMatchInfos({
+  orcaCli = process.env.ORCA_CLI_COMMAND || 'orca',
+  runCli = defaultRunCli,
+  timeoutMs = 4000,
+  forceRefresh = false,
+} = {}) {
+  try {
+    const cache = getEnvListCache(orcaCli, runCli, timeoutMs);
+    return await cache.get({ force: forceRefresh });
+  } catch {
+    return new Map();
+  }
+}
+
+export async function listEnvironmentEndpoints(options = {}) {
+  const infoMap = await listEnvironmentMatchInfos(options);
+  const hostMap = new Map();
+  for (const [name, info] of infoMap.entries()) {
+    hostMap.set(name, [...new Set(info.endpoints.map(ep => ep.hostname))]);
+  }
+  return hostMap;
+}
+
+export async function resolveSshConfigDetails(aliases, {
+  runSshG = defaultRunSshG,
+  ttlMs = SSH_G_CACHE_TTL_MS,
+  concurrency = SSH_G_CONCURRENCY,
+} = {}) {
+  const result = new Map();
+  const unique = [...new Set((Array.isArray(aliases) ? aliases : []).filter(isValidSshAlias))];
+  const toResolve = [];
+  const now = Date.now();
+
+  for (const alias of unique) {
+    const cached = sshGCache.get(alias);
+    if (cached && cached.expiresAt > now) {
+      if (cached.data) result.set(alias, cached.data);
+    } else {
+      toResolve.push(alias);
+    }
+  }
+
+  let index = 0;
+  const worker = async () => {
+    while (index < toResolve.length) {
+      const alias = toResolve[index++];
+      try {
+        const { stdout } = await runSshG(alias);
+        const parsed = parseSshGOutput(stdout);
+        sshGCache.set(alias, { expiresAt: Date.now() + ttlMs, data: parsed });
+        result.set(alias, parsed);
+      } catch {
+        sshGCache.set(alias, { expiresAt: Date.now() + Math.min(ttlMs, 60_000), data: null });
+      }
+    }
+  };
+
+  if (toResolve.length) {
+    await Promise.all(Array.from({ length: Math.min(concurrency, toResolve.length) }, worker));
+  }
+  return result;
+}
+
+function defaultRunSshG(alias) {
+  return new Promise((resolve, reject) => {
+    execFile('ssh', ['-G', '--', alias], { encoding: 'utf8', maxBuffer: 512 * 1024, timeout: 3000 }, (error, stdout, stderr) => {
+      if (error) reject(Object.assign(error, { stdout, stderr }));
+      else resolve({ stdout, stderr });
+    });
+  });
+}
+
+async function runWithHostSlot(alias, fn) {
+  let state = hostQueues.get(alias);
+  if (!state) {
+    state = { active: 0, queue: [] };
+    hostQueues.set(alias, state);
+  }
+  if (state.active >= MAX_SSH_SESSIONS) {
+    await new Promise(resolve => state.queue.push(resolve));
+  }
+  state.active++;
+  try {
+    return await fn();
+  } finally {
+    state.active--;
+    const next = state.queue.shift();
+    if (next) next();
+    else if (state.active === 0) hostQueues.delete(alias);
+  }
+}
+
+function isConnectionFailure(error) {
+  if (!error) return false;
+  if (error.code === 255 || error.killed) return true;
+  const text = `${error.stderr || ''} ${error.message || ''}`;
+  return /permission denied|publickey|timed out|timeout|connection refused|no route to host|could not resolve|host key verification failed|network is unreachable|connection closed/i.test(text);
+}
+
+export function parseRemotePathMarker(stdout) {
+  const text = String(stdout || '');
+  const start = text.indexOf(PATH_MARKER_START);
+  if (start === -1) return null;
+  const end = text.indexOf(PATH_MARKER_END, start + PATH_MARKER_START.length);
+  if (end === -1) return null;
+  const value = text.slice(start + PATH_MARKER_START.length, end).trim();
+  if (!value || /[\x00\r\n]/.test(value)) return null;
+  return value;
+}
+
+function getCachedRemotePath(alias) {
+  const cached = remotePathCache.get(alias);
+  if (!cached) return null;
+  if (Date.now() >= cached.expiresAt) return null;
+  return cached.path;
+}
+
+function scheduleRemotePathProbe(alias, runSsh) {
+  if (!isValidSshAlias(alias)) return;
+  const cached = remotePathCache.get(alias);
+  if (cached && Date.now() < cached.expiresAt) return;
+  if (remotePathPending.has(alias)) return;
+
+  const probeCmd = `sh -lc 'printf "\\n${PATH_MARKER_START}%s${PATH_MARKER_END}\\n" "$PATH"' </dev/null 2>/dev/null`;
+  const promise = runWithHostSlot(alias, () => runSsh(alias, probeCmd, { timeout: REMOTE_PATH_TIMEOUT_MS, connectTimeout: 4 }))
+    .then(({ stdout }) => {
+      const remotePath = parseRemotePathMarker(stdout);
+      remotePathCache.set(alias, {
+        path: remotePath,
+        expiresAt: Date.now() + (remotePath ? REMOTE_PATH_SUCCESS_TTL_MS : REMOTE_PATH_FAILURE_TTL_MS),
+      });
+    })
+    .catch(() => {
+      remotePathCache.set(alias, {
+        path: null,
+        expiresAt: Date.now() + REMOTE_PATH_FAILURE_TTL_MS,
+      });
+    })
+    .finally(() => {
+      remotePathPending.delete(alias);
+    });
+  remotePathPending.set(alias, promise);
+}
+
+function defaultRunSsh(alias, remoteCommand, { input, timeout = 15000, connectTimeout = 5 } = {}) {
+  return new Promise((resolve, reject) => {
+    const args = [...buildSshBaseArgs({ alias, connectTimeout }), remoteCommand];
     const child = execFile('ssh', args, {
       encoding: 'utf8',
       maxBuffer: MAX_BUFFER,
@@ -37,6 +299,146 @@ function defaultRunSsh(alias, remoteCommand, { input, timeout = 15000 } = {}) {
       child.stdin?.end();
     }
   });
+}
+
+async function invokeSshManaged(alias, remoteCommand, options = {}) {
+  const {
+    runSsh = defaultRunSsh,
+    bypassCircuitBreaker = false,
+    skipPathProbe = false,
+    ...execOpts
+  } = options;
+
+  if (!isValidSshAlias(alias)) throw new Error('Invalid SSH alias.');
+
+  if (!bypassCircuitBreaker) {
+    const circuit = hostCircuitState.get(alias);
+    if (circuit && Date.now() < circuit.failedUntil) {
+      throw Object.assign(new Error(circuit.message), { code: 255, circuitOpen: true });
+    }
+  }
+
+  return runWithHostSlot(alias, async () => {
+    try {
+      const result = await runSsh(alias, remoteCommand, execOpts);
+      hostCircuitState.delete(alias);
+      if (!skipPathProbe && runSsh === defaultRunSsh) {
+        scheduleRemotePathProbe(alias, runSsh);
+      }
+      return result;
+    } catch (error) {
+      if (isConnectionFailure(error)) {
+        const cleanMsg = String(error?.stderr?.trim() || error?.message || 'SSH connection failed.')
+          .replace(/(https?:\/\/)[^/\s@]+@/g, '$1')
+          .slice(0, 500);
+        hostCircuitState.set(alias, {
+          failedUntil: Date.now() + SSH_FAILURE_COOLDOWN_MS,
+          message: cleanMsg,
+        });
+      }
+      throw error;
+    }
+  });
+}
+
+export async function testSshConnection({
+  alias,
+  remotePath = '',
+  runSsh = defaultRunSsh,
+  locale = 'zh-CN',
+} = {}) {
+  if (!isValidSshAlias(alias)) {
+    const zh = typeof locale === 'string' && /^zh\b/i.test(locale);
+    return {
+      ok: false,
+      code: 'invalid-alias',
+      message: zh
+        ? 'SSH 别名格式无效：不能以 - 开头，且只能包含字母、数字、点、下划线、连字符或 user@host。'
+        : 'Invalid SSH alias: must not start with "-" and may only contain letters, digits, ".", "_", "-", or user@host.',
+    };
+  }
+  const cleanAlias = alias.trim();
+  const hasRemotePath = typeof remotePath === 'string' && remotePath.startsWith('/');
+  const cmd = hasRemotePath
+    ? `echo __ORCA_SSH_OK__; if [ -d ${shellQuote(remotePath)} ] && git -C ${shellQuote(remotePath)} rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo __ORCA_REPO_OK__; else echo __ORCA_REPO_MISSING__; fi`
+    : 'echo __ORCA_SSH_OK__';
+
+  try {
+    const { stdout, stderr } = await invokeSshManaged(cleanAlias, cmd, {
+      runSsh,
+      timeout: SSH_TEST_TIMEOUT_MS,
+      connectTimeout: 4,
+      bypassCircuitBreaker: true,
+    });
+    const out = String(stdout || '');
+    if (!out.includes('__ORCA_SSH_OK__')) {
+      return {
+        ok: false,
+        ...diagnoseSshError({ stderr, message: out, alias: cleanAlias, remotePath, stage: 'connect', locale }),
+      };
+    }
+    if (hasRemotePath && !out.includes('__ORCA_REPO_OK__')) {
+      return {
+        ok: false,
+        ...diagnoseSshError({ remotePath, alias: cleanAlias, stage: 'repo', locale }),
+      };
+    }
+    clearSshCircuitBreaker(cleanAlias);
+    return { ok: true, alias: cleanAlias };
+  } catch (error) {
+    return {
+      ok: false,
+      ...diagnoseSshError({
+        stderr: error?.stderr,
+        message: error?.message,
+        alias: cleanAlias,
+        remotePath,
+        stage: 'connect',
+        locale,
+      }),
+    };
+  }
+}
+
+export async function testAndSaveSsh({
+  orca,
+  envName,
+  alias,
+  remotePath = '',
+  locale = 'zh-CN',
+  runSsh = defaultRunSsh,
+  onSaved,
+} = {}) {
+  if (!isValidHostName(envName)) {
+    return { ok: false, code: 'invalid-env', message: 'Invalid environment name.' };
+  }
+  const testResult = await testSshConnection({ alias, remotePath, runSsh, locale });
+  if (!testResult.ok) return testResult;
+
+  const cleanEnv = envName.trim();
+  const cleanAlias = alias.trim();
+  let savedVia = 'settings';
+  try {
+    const current = await readPluginSettings(orca);
+    const updated = mergeSshHostMap(current.sshHostMap, cleanEnv, cleanAlias);
+    if (typeof orca?.settings?.set === 'function') {
+      await orca.settings.set('sshHostMap', updated);
+    } else {
+      throw new Error('settings.set unavailable');
+    }
+  } catch {
+    savedVia = 'storage';
+    if (typeof orca?.storage?.set === 'function') {
+      const existing = await orca.storage.get(SSH_HOST_MAP_OVERRIDES_KEY).catch(() => null);
+      const next = existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...existing } : {};
+      next[cleanEnv] = cleanAlias;
+      await orca.storage.set(SSH_HOST_MAP_OVERRIDES_KEY, next);
+    }
+  }
+
+  clearSshCircuitBreaker(cleanAlias);
+  onSaved?.();
+  return { ok: true, envName: cleanEnv, alias: cleanAlias, savedVia };
 }
 
 function validateRelativeRepoPath(relPath) {
@@ -67,24 +469,26 @@ function validateRefName(name, label = 'name') {
   return name;
 }
 
-function buildRemoteGitCommand(remotePath, gitArgs) {
+function buildRemoteGitCommand(remotePath, gitArgs, sshAlias) {
   const quotedArgs = ['--no-optional-locks', '--literal-pathspecs', '-C', remotePath, ...gitArgs].map(shellQuote);
-  return `LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 git ${quotedArgs.join(' ')}`;
+  const cachedPath = sshAlias ? getCachedRemotePath(sshAlias) : null;
+  const pathPrefix = cachedPath ? `PATH=${shellQuote(cachedPath)} ` : '';
+  return `LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 ${pathPrefix}git ${quotedArgs.join(' ')}`;
 }
 
-async function execRemoteGit({ sshAlias, remotePath, runSsh = defaultRunSsh }, gitArgs, options = {}) {
+async function execRemoteGit({ sshAlias, remotePath, runSsh = defaultRunSsh, bypassCircuitBreaker = false }, gitArgs, options = {}) {
   if (!isValidSshAlias(sshAlias)) {
     throw new Error('Invalid SSH alias.');
   }
-  const command = buildRemoteGitCommand(remotePath, gitArgs);
-  return runSsh(sshAlias, command, options);
+  const command = buildRemoteGitCommand(remotePath, gitArgs, sshAlias);
+  return invokeSshManaged(sshAlias, command, { runSsh, bypassCircuitBreaker, ...options });
 }
 
-async function execRemoteShell({ sshAlias, runSsh = defaultRunSsh }, command, options = {}) {
+async function execRemoteShell({ sshAlias, runSsh = defaultRunSsh, bypassCircuitBreaker = false }, command, options = {}) {
   if (!isValidSshAlias(sshAlias)) {
     throw new Error('Invalid SSH alias.');
   }
-  return runSsh(sshAlias, command, options);
+  return invokeSshManaged(sshAlias, command, { runSsh, bypassCircuitBreaker, ...options });
 }
 
 function emptyGroups() {
@@ -146,7 +550,7 @@ function parseOperationMarker(stdout) {
 
 async function getRemoteOperation(ctx) {
   const cmd = [
-    `gitdir=$(${buildRemoteGitCommand(ctx.remotePath, ['rev-parse', '--absolute-git-dir'])}) || exit 0`,
+    `gitdir=$(${buildRemoteGitCommand(ctx.remotePath, ['rev-parse', '--absolute-git-dir'], ctx.sshAlias)}) || exit 0`,
     'if [ -e "$gitdir/rebase-merge" ] || [ -e "$gitdir/rebase-apply" ]; then echo rebase',
     'elif [ -e "$gitdir/MERGE_HEAD" ]; then echo merge',
     'elif [ -e "$gitdir/CHERRY_PICK_HEAD" ] || [ -e "$gitdir/sequencer/todo" ]; then echo cherryPick',
@@ -677,7 +1081,16 @@ async function runRemoteOperation(ctx, args) {
   return { ...status, ...(message ? { message } : {}) };
 }
 
-export async function handleRemoteToolCall({ name, args = {}, remote, sshAlias, hostKind = 'environment', locale = 'zh-CN', runSsh = defaultRunSsh }) {
+export async function handleRemoteToolCall({
+  name,
+  args = {},
+  remote,
+  sshAlias,
+  hostKind = 'environment',
+  locale = 'zh-CN',
+  runSsh = defaultRunSsh,
+  bypassCircuitBreaker = false,
+}) {
   if (name === 'desktop_pick_checkout' || name === 'desktop_file_action') {
     throw new Error(buildRemoteUnsupportedMessage({ action: name, locale }));
   }
@@ -696,6 +1109,7 @@ export async function handleRemoteToolCall({ name, args = {}, remote, sshAlias, 
     sshAlias,
     locale,
     runSsh,
+    bypassCircuitBreaker,
   };
 
   switch (name) {

@@ -6,23 +6,41 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import vm from 'node:vm';
-import activate, { deactivate, handleOrcaToolCall, sanitizeError } from '../plugins/orca-git-workbench/main.mjs';
+import activate, { deactivate, handleOrcaToolCall, handleSshCandidates, sanitizeError } from '../plugins/orca-git-workbench/main.mjs';
 import {
   clearRemoteDiscoveryCache,
   listOrcaProjects,
+  PROJECTS_SNAPSHOT_KEY,
   RECENT_CHECKOUTS_KEY,
   scanNestedGitRepos,
 } from '../plugins/orca-git-workbench/orca-projects.mjs';
+import { createLastingCache } from '../plugins/orca-git-workbench/lasting-cache.mjs';
 import {
+  diagnoseSshError,
   encodeRemoteCheckout,
+  extractEndpointHostnames,
   isValidSshAlias,
   parseRemoteCheckout,
   parseSshConfigAliases,
+  parseSshConfigEntries,
+  parseSshGOutput,
   parseSshHostMap,
+  readSshConfigEntries,
+  recommendSshCandidates,
+  resolveAutoSshAlias,
   resolveSshAlias,
   shellQuote,
+  SSH_HOST_MAP_OVERRIDES_KEY,
 } from '../plugins/orca-git-workbench/remote-config.mjs';
-import { handleRemoteToolCall } from '../plugins/orca-git-workbench/remote-git.mjs';
+import {
+  buildSshBaseArgs,
+  clearEnvironmentEndpointsCache,
+  clearSshCircuitBreaker,
+  handleRemoteToolCall,
+  MAX_SSH_SESSIONS,
+  parseRemotePathMarker,
+  testAndSaveSsh,
+} from '../plugins/orca-git-workbench/remote-git.mjs';
 import { git } from '../plugins/source-control-proof/git-status.mjs';
 import { buildOrcaPanelHtml } from '../scripts/build-orca-panel.mjs';
 
@@ -289,6 +307,8 @@ test('worker activate registers handlers, reacts to workspace.changed, and clean
     'event:workspace.changed',
     'handle:git-workbench.context',
     'handle:git-workbench.settings',
+    'handle:git-workbench.sshCandidates',
+    'handle:git-workbench.testAndSaveSsh',
     'handle:git-workbench.tool',
     'settings:onDidChange',
   ]);
@@ -597,8 +617,10 @@ test('sshHostMap parsing, SSH config exact matching, and option-injection reject
   assert.equal(malformed.invalid.length, 1);
 
   assert.equal(isValidSshAlias('valid-host_1.local'), true);
+  assert.equal(isValidSshAlias('deploy@valid-host.local'), true);
   assert.equal(isValidSshAlias('-oStrictHostKeyChecking=no'), false);
-  assert.equal(isValidSshAlias('user@host'), false);
+  assert.equal(isValidSshAlias('user@-bad'), false);
+  assert.equal(isValidSshAlias('a@b@c'), false);
   assert.equal(isValidSshAlias('host;id'), false);
 
   const sshConfig = `
@@ -1021,9 +1043,512 @@ test('Orca projects include structured grouping fields and panel HTML keeps feed
   const html = await readFile(join(repoRoot, 'plugins', 'orca-git-workbench', 'panel.html'), 'utf8');
   assert.match(html, /\.sc-workspace-feedback\s*\{[^}]*position:\s*static\s*!important/);
   assert.match(html, /orca-ssh-notice/);
+  assert.match(html, /orca-ssh-select/);
+  assert.match(html, /orca-ssh-test-btn/);
+  assert.match(html, /orca-ssh-reopen-bar/);
+  assert.match(html, /orca-sync-status/);
   assert.match(html, /orca-host-filter/);
   assert.match(html, /orca-device-group/);
   assert.match(html, /orca-folder-group/);
   assert.match(html, /orca-loading-hint/);
   assert.doesNotMatch(html, /orca-folder-icon/);
+});
+
+test('parseSshConfigEntries extracts Host/HostName safely, classifies Git hosts, and skips sensitive directives', () => {
+  const sample = `
+    # Global wildcard should be ignored
+    Host *
+      ServerAliveInterval 60
+      IdentityFile ~/.ssh/secret_key
+
+    Host prod-box
+      HostName 203.0.113.20
+      User deploy
+      IdentityFile ~/.ssh/prod_key
+
+    Host github.com
+      HostName ssh.github.com
+      Port 443
+
+    Host gitee-work
+      HostName gitee.com
+
+    Host bad-wild-*
+      HostName 203.0.113.21
+
+    Host -dangerous
+      HostName 203.0.113.22
+  `;
+  const entries = parseSshConfigEntries(sample);
+  assert.deepEqual(entries, [
+    { alias: 'prod-box', hostName: '203.0.113.20', isGitHost: false },
+    { alias: 'github.com', hostName: 'ssh.github.com', isGitHost: true },
+    { alias: 'gitee-work', hostName: 'gitee.com', isGitHost: true },
+  ]);
+  const serialized = JSON.stringify(entries);
+  assert.equal(serialized.includes('secret_key'), false);
+  assert.equal(serialized.includes('prod_key'), false);
+  assert.equal(serialized.includes('IdentityFile'), false);
+});
+
+test('recommendSshCandidates prioritizes exact alias and non-loopback endpoint matches', () => {
+  const endpoints = extractEndpointHostnames({
+    endpoints: [
+      { kind: 'websocket', endpoint: 'ws://127.0.0.1:4999' },
+      { kind: 'websocket', endpoint: 'ws://203.0.113.50:8443' },
+      { kind: 'websocket', endpoint: 'ws://localhost:3000' },
+    ],
+  });
+  assert.deepEqual(endpoints, ['203.0.113.50']);
+
+  const entries = [
+    { alias: 'github.com', hostName: 'github.com', isGitHost: true },
+    { alias: 'other-vps', hostName: '203.0.113.99', isGitHost: false },
+    { alias: 'matched-vps', hostName: '203.0.113.50', isGitHost: false },
+    { alias: 'local-loop', hostName: '127.0.0.1', isGitHost: false },
+  ];
+
+  const byEndpoint = recommendSshCandidates({ envName: 'remote-env', entries, envEndpoints: ['203.0.113.50', '127.0.0.1'] });
+  assert.equal(byEndpoint[0].alias, 'matched-vps');
+  assert.equal(byEndpoint[0].recommended, true);
+  assert.equal(byEndpoint[0].reason, 'endpoint-match');
+  assert.equal(byEndpoint.find(item => item.alias === 'local-loop').recommended, false);
+  assert.equal(byEndpoint.at(-1).alias, 'github.com');
+
+  const byExact = recommendSshCandidates({ envName: 'other-vps', entries, envEndpoints: [] });
+  assert.equal(byExact[0].alias, 'other-vps');
+  assert.equal(byExact[0].recommended, true);
+  assert.equal(byExact[0].reason, 'exact-alias');
+});
+
+test('diagnoseSshError produces clear zh-CN and en diagnostics across failure categories', () => {
+  assert.equal(diagnoseSshError({ stderr: 'Permission denied (publickey).', alias: 'srv', locale: 'zh-CN' }).code, 'auth');
+  assert.match(diagnoseSshError({ stderr: 'Permission denied (publickey).', alias: 'srv', locale: 'zh-CN' }).message, /免密认证失败/);
+  assert.match(diagnoseSshError({ stderr: 'Permission denied (publickey).', alias: 'srv', locale: 'en' }).message, /authentication failed/i);
+
+  assert.equal(diagnoseSshError({ stderr: 'ssh: connect to host x port 22: Operation timed out', alias: 'srv', locale: 'zh-CN' }).code, 'unreachable');
+  assert.match(diagnoseSshError({ stderr: 'Connection refused', alias: 'srv', locale: 'en' }).message, /Unable to reach/i);
+
+  assert.equal(diagnoseSshError({ stderr: 'Host key verification failed.', alias: 'srv', locale: 'zh-CN' }).code, 'hostkey');
+  assert.match(diagnoseSshError({ stderr: 'Host key verification failed.', alias: 'srv', locale: 'zh-CN' }).message, /ssh srv/);
+
+  assert.equal(diagnoseSshError({ stage: 'repo', remotePath: '/srv/missing', locale: 'zh-CN' }).code, 'repo-missing');
+  assert.match(diagnoseSshError({ stage: 'repo', remotePath: '/srv/missing', locale: 'en' }).message, /\/srv\/missing/);
+});
+
+test('testAndSaveSsh validates aliases, checks repo path, writes settings, and falls back to storage', async () => {
+  const savedSettings = new Map();
+  const mock = createMockOrca({ settings: { remoteDiscovery: true, scanNestedRepos: true, sshHostMap: 'existing=alias-0' } });
+  mock.orca.settings.set = async (key, value) => {
+    savedSettings.set(key, value);
+  };
+
+  // 1. Option injection rejected without calling SSH
+  let sshCalled = false;
+  const badAlias = await testAndSaveSsh({
+    orca: mock.orca,
+    envName: 'env-a',
+    alias: '-oProxyCommand=id',
+    runSsh: async () => { sshCalled = true; return { stdout: '' }; },
+  });
+  assert.equal(badAlias.ok, false);
+  assert.equal(badAlias.code, 'invalid-alias');
+  assert.equal(sshCalled, false);
+
+  // 2. Failing SSH test does NOT persist mapping
+  const authFail = await testAndSaveSsh({
+    orca: mock.orca,
+    envName: 'env-a',
+    alias: 'alias-a',
+    locale: 'zh-CN',
+    runSsh: async () => { throw Object.assign(new Error('failed'), { stderr: 'Permission denied (publickey).' }); },
+  });
+  assert.equal(authFail.ok, false);
+  assert.equal(authFail.code, 'auth');
+  assert.equal(savedSettings.size, 0);
+
+  // 3. SSH connects but remote repo is missing -> does NOT persist
+  const repoFail = await testAndSaveSsh({
+    orca: mock.orca,
+    envName: 'env-a',
+    alias: 'alias-a',
+    remotePath: '/srv/missing',
+    locale: 'en',
+    runSsh: async () => ({ stdout: '__ORCA_SSH_OK__\n__ORCA_REPO_MISSING__\n' }),
+  });
+  assert.equal(repoFail.ok, false);
+  assert.equal(repoFail.code, 'repo-missing');
+  assert.equal(savedSettings.size, 0);
+
+  // 4. Success persists merged sshHostMap via settings.set
+  let onSavedCount = 0;
+  const okRes = await testAndSaveSsh({
+    orca: mock.orca,
+    envName: 'env-a',
+    alias: 'alias-a',
+    remotePath: '/srv/repo',
+    runSsh: async () => ({ stdout: '__ORCA_SSH_OK__\n__ORCA_REPO_OK__\n' }),
+    onSaved: () => { onSavedCount++; },
+  });
+  assert.deepEqual(okRes, { ok: true, envName: 'env-a', alias: 'alias-a', savedVia: 'settings' });
+  assert.equal(savedSettings.get('sshHostMap'), 'existing=alias-0,env-a=alias-a');
+  assert.equal(onSavedCount, 1);
+
+  // 5. Fallback to orca.storage when settings.set rejects
+  mock.orca.settings.set = async () => { throw new Error('settings read-only'); };
+  const fallbackRes = await testAndSaveSsh({
+    orca: mock.orca,
+    envName: 'env-b',
+    alias: 'alias-b',
+    runSsh: async () => ({ stdout: '__ORCA_SSH_OK__\n' }),
+  });
+  assert.deepEqual(fallbackRes, { ok: true, envName: 'env-b', alias: 'alias-b', savedVia: 'storage' });
+  const overrides = await mock.orca.storage.get(SSH_HOST_MAP_OVERRIDES_KEY);
+  assert.deepEqual(overrides, { 'env-b': 'alias-b' });
+});
+
+test('listOrcaProjects supports stale-while-revalidate snapshot and cold-start progressive remote loading', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'orca-git-wb-swr-'));
+  t.after(() => {
+    clearRemoteDiscoveryCache();
+    return rm(root, { recursive: true, force: true });
+  });
+
+  const localRepo = join(root, 'local-repo');
+  await mkdir(localRepo, { recursive: true });
+  initGitRepo(localRepo, 'main');
+
+  const runCli = async (_bin, args) => {
+    const key = args.join(' ');
+    if (key === 'host list --json') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { hosts: [{ kind: 'environment', name: 'env-fast', id: 'e1', platform: 'linux' }] },
+        }),
+      };
+    }
+    if (key === 'repo list --environment env-fast --json') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { repos: [{ id: 'r1', path: '/srv/remote-app', displayName: 'remote-app', kind: 'git' }] },
+        }),
+      };
+    }
+    if (key === 'worktree ps --environment env-fast --json') {
+      return { stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }) };
+    }
+    throw new Error(`Unexpected CLI: ${key}`);
+  };
+
+  // 1. Cold start returns local immediately and pushes full list via onUpdate
+  clearRemoteDiscoveryCache();
+  const coldMock = createMockOrca({
+    projects: [{ id: 'p-local', name: 'local-repo', kind: 'git', hostId: 'local', path: localRepo }],
+    settings: { remoteDiscovery: true, scanNestedRepos: false, sshHostMap: '' },
+  });
+  const updates = [];
+  const coldRes = await listOrcaProjects(coldMock.orca, {
+    git,
+    runCli,
+    sshConfigPath: '/nonexistent/ssh_config',
+    onUpdate: payload => updates.push(payload),
+    waitForBackground: true,
+  });
+  assert.equal(coldRes.discoveringRemote, true);
+  assert.equal(coldRes.projects.length, 1);
+  assert.equal(coldRes.projects[0].hostName, 'local');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].projects.length, 2);
+  assert.ok(await coldMock.orca.storage.get(PROJECTS_SNAPSHOT_KEY));
+
+  // 2. Stale snapshot returns immediately with stale: true and refreshes in background
+  const staleSnapshot = {
+    projects: [{ projectId: 'stale', projectName: 'stale-repo', label: 'stale-repo', path: localRepo, hostName: 'local', hostKind: 'local', remoteReady: true, checkouts: [] }],
+    hosts: [{ id: 'local', name: 'local', kind: 'local', sshAlias: null, remoteReady: true }],
+    homeDirectory: root,
+    discovery: { source: 'Orca workspaces' },
+    updatedAt: Date.now() - 120_000,
+  };
+  clearRemoteDiscoveryCache();
+  const swrMock = createMockOrca({
+    projects: [{ id: 'p-local', name: 'local-repo', kind: 'git', hostId: 'local', path: localRepo }],
+    storage: { [PROJECTS_SNAPSHOT_KEY]: staleSnapshot },
+    settings: { remoteDiscovery: true, scanNestedRepos: false, sshHostMap: '' },
+  });
+  const swrUpdates = [];
+  const swrRes = await listOrcaProjects(swrMock.orca, {
+    git,
+    runCli,
+    sshConfigPath: '/nonexistent/ssh_config',
+    onUpdate: payload => swrUpdates.push(payload),
+    waitForBackground: true,
+  });
+  assert.equal(swrRes.stale, true);
+  assert.equal(swrRes.refreshing, true);
+  assert.equal(swrRes.projects[0].label, 'stale-repo');
+  assert.equal(swrUpdates.length, 1);
+  assert.equal(swrUpdates[0].projects.length, 2);
+});
+
+test('handleSshCandidates combines ssh config entries and environment endpoints', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'orca-git-wb-candidates-'));
+  t.after(() => {
+    clearEnvironmentEndpointsCache();
+    return rm(root, { recursive: true, force: true });
+  });
+  const sshConfig = join(root, 'config');
+  await writeFile(sshConfig, 'Host my-box\n  HostName 203.0.113.88\nHost github.com\n  HostName github.com\n');
+
+  const mock = createMockOrca({ settings: { remoteDiscovery: true, scanNestedRepos: true, sshHostMap: '' } });
+  const result = await handleSshCandidates(mock.orca, { envName: 'env-prod' }, {
+    sshConfigPath: sshConfig,
+    runSshG: async alias => ({ stdout: `hostname ${alias === 'my-box' ? '203.0.113.88' : alias}\n` }),
+    runCli: async () => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result: {
+          environments: [{ name: 'env-prod', endpoints: [{ kind: 'websocket', endpoint: 'ws://203.0.113.88:9000' }] }],
+        },
+      }),
+    }),
+  });
+  assert.equal(result.envName, 'env-prod');
+  assert.equal(result.hasConfigFile, true);
+  assert.equal(result.candidates[0].alias, 'my-box');
+  assert.equal(result.candidates[0].recommended, true);
+  assert.equal(result.candidates[1].alias, 'github.com');
+  assert.equal(result.candidates[1].isGitHost, true);
+});
+
+test('buildSshBaseArgs enables ControlMaster only on non-Windows without noMux and never relaxes host keys', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'orca-git-wb-sshargs-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sshDir = join(root, '.ssh');
+
+  const unixArgs = buildSshBaseArgs({ alias: 'my-host', connectTimeout: 4, platform: 'darwin', sshDir, noMux: false });
+  assert.ok(unixArgs.includes('ControlMaster=auto'));
+  assert.ok(unixArgs.some(arg => arg.startsWith('ControlPath=') && arg.endsWith('gw-%C')));
+  assert.ok(unixArgs.includes('ControlPersist=300'));
+  assert.ok(unixArgs.includes('BatchMode=yes'));
+  assert.ok(unixArgs.includes('ConnectTimeout=4'));
+  assert.equal(unixArgs.includes('--'), true);
+  assert.equal(unixArgs.at(-1), 'my-host');
+  assert.equal(unixArgs.some(arg => /StrictHostKeyChecking=no/i.test(arg)), false);
+
+  const noMuxArgs = buildSshBaseArgs({ alias: 'my-host', platform: 'linux', sshDir, noMux: true });
+  assert.equal(noMuxArgs.some(arg => arg.startsWith('ControlMaster=')), false);
+
+  const winArgs = buildSshBaseArgs({ alias: 'my-host', platform: 'win32', sshDir, noMux: false });
+  assert.equal(winArgs.some(arg => arg.startsWith('ControlMaster=')), false);
+});
+
+test('remote SSH limits per-host concurrency to 6 and trips 20s circuit breaker with manual bypass', async t => {
+  clearSshCircuitBreaker();
+  t.after(() => clearSshCircuitBreaker());
+
+  const remote = parseRemoteCheckout('orca-remote://env-limit/srv/repo');
+  let active = 0;
+  let peak = 0;
+  const mockRun = async (_alias, command) => {
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    active--;
+    if (command.includes("'status'")) return { stdout: '# branch.head main\0' };
+    return { stdout: '' };
+  };
+
+  await Promise.all(Array.from({ length: 10 }, () => handleRemoteToolCall({
+    name: 'git_status',
+    args: { repoPath: remote.uri },
+    remote,
+    sshAlias: 'limit-host',
+    runSsh: mockRun,
+  })));
+  assert.ok(peak <= MAX_SSH_SESSIONS, `Expected peak <= ${MAX_SSH_SESSIONS}, got ${peak}`);
+  assert.equal(active, 0);
+
+  // Circuit breaker: fail once, next call fails fast without invoking SSH, bypass retries, success clears.
+  let callCount = 0;
+  const failingRun = async () => {
+    callCount++;
+    throw Object.assign(new Error('Connection refused'), { code: 255, stderr: 'Connection refused' });
+  };
+  await assert.rejects(
+    handleRemoteToolCall({ name: 'git_status', args: { repoPath: remote.uri }, remote, sshAlias: 'flaky-host', runSsh: failingRun }),
+    /Connection refused/,
+  );
+  const callsAfterFirstFailure = callCount;
+  assert.ok(callsAfterFirstFailure >= 1);
+
+  await assert.rejects(
+    handleRemoteToolCall({ name: 'git_status', args: { repoPath: remote.uri }, remote, sshAlias: 'flaky-host', runSsh: failingRun }),
+    err => err.circuitOpen === true,
+  );
+  assert.equal(callCount, callsAfterFirstFailure, 'Circuit breaker should short-circuit without spawning SSH');
+
+  const okRun = async () => {
+    callCount++;
+    return { stdout: '__ORCA_SSH_OK__\n' };
+  };
+  const bypassed = await testAndSaveSsh({
+    orca: createMockOrca().orca,
+    envName: 'env-limit',
+    alias: 'flaky-host',
+    runSsh: okRun,
+  });
+  assert.equal(bypassed.ok, true);
+  assert.equal(callCount, callsAfterFirstFailure + 1, 'Manual testAndSaveSsh must bypass circuit breaker');
+
+  // Circuit breaker should now be cleared for flaky-host.
+  await handleRemoteToolCall({
+    name: 'git_status',
+    args: { repoPath: remote.uri },
+    remote,
+    sshAlias: 'flaky-host',
+    runSsh: async () => ({ stdout: '# branch.head main\0' }),
+  });
+});
+
+test('readSshConfigEntries tracks Include files with wildcard and cycle protection', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'orca-git-wb-include-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const confD = join(root, 'conf.d');
+  await mkdir(confD, { recursive: true });
+  const mainConfig = join(root, 'config');
+  const subA = join(confD, '01-servers.conf');
+  const subB = join(confD, '02-loop.conf');
+
+  await writeFile(mainConfig, `Include ${join(confD, '*.conf')}\nHost root-box\n  HostName 203.0.113.10\n`);
+  await writeFile(subA, 'Host alpha-srv\n  HostName 203.0.113.11\n');
+  await writeFile(subB, `Include ${mainConfig}\nHost beta-srv\n  HostName 203.0.113.12\n`);
+
+  const { entries, hasConfigFile } = await readSshConfigEntries(mainConfig);
+  assert.equal(hasConfigFile, true);
+  assert.deepEqual(
+    entries.map(item => item.alias).sort(),
+    ['alpha-srv', 'beta-srv', 'root-box'],
+  );
+});
+
+test('resolveAutoSshAlias uses ssh -G uniquely, ignores loopback and ambiguity, and honors explicit map', () => {
+  const parsedG = parseSshGOutput('hostname 203.0.113.77\nport 2222\nuser deploy\n');
+  assert.deepEqual(parsedG, { hostname: '203.0.113.77', port: 2222, user: 'deploy' });
+
+  const entries = [
+    { alias: 'box-unique', hostName: 'box.internal', isGitHost: false },
+    { alias: 'dup-a', hostName: '203.0.113.99', isGitHost: false },
+    { alias: 'dup-b', hostName: '203.0.113.99', isGitHost: false },
+    { alias: 'local-alias', hostName: '127.0.0.1', isGitHost: false },
+    { alias: 'exact-name', hostName: null, isGitHost: false },
+  ];
+  const sshGByAlias = new Map([
+    ['box-unique', { hostname: '203.0.113.77', port: 22, user: 'ops' }],
+    ['dup-a', { hostname: '203.0.113.99', port: 22, user: 'ops' }],
+    ['dup-b', { hostname: '203.0.113.99', port: 22, user: 'ops' }],
+    ['local-alias', { hostname: '127.0.0.1', port: 22, user: 'ops' }],
+  ]);
+
+  // 1. Unique non-loopback match via ssh -G
+  assert.deepEqual(
+    resolveAutoSshAlias({
+      envName: 'prod-env',
+      envInfo: { endpoints: [{ hostname: '203.0.113.77', port: 8443 }] },
+      entries,
+      sshGByAlias,
+    }),
+    { alias: 'box-unique', source: 'auto-config' },
+  );
+
+  // 2. Ambiguous match (dup-a and dup-b share IP) must NOT guess
+  assert.deepEqual(
+    resolveAutoSshAlias({
+      envName: 'ambig-env',
+      envInfo: { endpoints: [{ hostname: '203.0.113.99', port: 8443 }] },
+      entries,
+      sshGByAlias,
+    }),
+    { alias: null, source: null },
+  );
+
+  // 3. Loopback endpoint must NOT auto-match
+  assert.deepEqual(
+    resolveAutoSshAlias({
+      envName: 'tunnel-env',
+      envInfo: { endpoints: [{ hostname: '127.0.0.1', port: 8443 }] },
+      entries,
+      sshGByAlias,
+    }),
+    { alias: null, source: null },
+  );
+
+  // 4. Explicit sshHostMap overrides auto-matching
+  assert.deepEqual(
+    resolveAutoSshAlias({
+      envName: 'prod-env',
+      envInfo: { endpoints: [{ hostname: '203.0.113.77', port: 8443 }] },
+      entries,
+      sshGByAlias,
+      explicitMap: new Map([['prod-env', 'manual-override']]),
+    }),
+    { alias: 'manual-override', source: 'setting' },
+  );
+});
+
+test('createLastingCache serves stale value while refreshing in background and survives failures', async () => {
+  let count = 0;
+  let shouldFail = false;
+  let nowOffset = 0;
+  const originalNow = Date.now;
+  Date.now = () => originalNow() + nowOffset;
+  try {
+    const cache = createLastingCache(1000, async () => {
+      count++;
+      if (shouldFail) throw new Error('boom');
+      return `v${count}`;
+    });
+
+    assert.equal(await cache.get(), 'v1');
+    assert.equal(count, 1);
+
+    // Still fresh -> no refetch
+    assert.equal(await cache.get(), 'v1');
+    assert.equal(count, 1);
+
+    // Expired -> returns stale immediately and refreshes in background
+    nowOffset = 2000;
+    assert.equal(await cache.get(), 'v1');
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(count, 2);
+    assert.equal(await cache.get(), 'v2');
+
+    // Failure keeps last good value
+    shouldFail = true;
+    nowOffset = 5000;
+    assert.equal(await cache.get(), 'v2');
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(await cache.get(), 'v2');
+
+    // Invalidate triggers next background refresh cleanly
+    shouldFail = false;
+    cache.invalidate();
+    assert.equal(await cache.get(), 'v2');
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(await cache.get(), 'v4');
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('parseRemotePathMarker extracts safe PATH ignoring shell startup noise', () => {
+  assert.equal(
+    parseRemotePathMarker('Welcome to host!\n<gw-path>/opt/homebrew/bin:/usr/bin:/bin</gw-path>\nbye'),
+    '/opt/homebrew/bin:/usr/bin:/bin',
+  );
+  assert.equal(parseRemotePathMarker('no marker here'), null);
+  assert.equal(parseRemotePathMarker('<gw-path>bad\npath</gw-path>'), null);
+  assert.equal(parseRemotePathMarker('<gw-path>   </gw-path>'), null);
 });

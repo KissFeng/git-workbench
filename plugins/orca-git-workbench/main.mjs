@@ -12,11 +12,19 @@ import {
 import {
   parseRemoteCheckout,
   parseSshHostMap,
-  readExactSshConfigAliases,
   readPluginSettings,
-  resolveSshAlias,
+  readSshConfigEntries,
+  recommendSshCandidates,
+  resolveAutoSshAlias,
 } from './remote-config.mjs';
-import { handleRemoteToolCall } from './remote-git.mjs';
+import {
+  clearEnvironmentEndpointsCache,
+  clearSshCircuitBreaker,
+  handleRemoteToolCall,
+  listEnvironmentMatchInfos,
+  resolveSshConfigDetails,
+  testAndSaveSsh,
+} from './remote-git.mjs';
 
 const allowedTools = new Set([
   'source_control_panel',
@@ -53,6 +61,33 @@ async function resolveLaunchCheckout(orca, { workspaceId = '' } = {}) {
   return { needsCheckout: true };
 }
 
+export async function handleSshCandidates(orca, input = {}, options = {}) {
+  const envName = typeof input?.envName === 'string' ? input.envName.trim() : '';
+  const [settings, { entries, hasConfigFile }, envMatchInfos] = await Promise.all([
+    readPluginSettings(orca),
+    readSshConfigEntries(options.sshConfigPath),
+    listEnvironmentMatchInfos({
+      orcaCli: options.orcaCli,
+      runCli: options.runCli,
+    }),
+  ]);
+  const serverAliases = entries.filter(entry => !entry.isGitHost).map(entry => entry.alias);
+  const sshGByAlias = await resolveSshConfigDetails(serverAliases, {
+    ...(options.runSshG ? { runSshG: options.runSshG } : {}),
+  });
+  const { map: sshHostMap } = parseSshHostMap(settings.sshHostMap);
+  const currentAlias = sshHostMap.get(envName) || null;
+  const envInfo = envMatchInfos.get(envName) || null;
+  const envEndpoints = envInfo ? envInfo.endpoints.map(ep => ep.hostname) : [];
+  const candidates = recommendSshCandidates({ envName, entries, envEndpoints, sshGByAlias });
+  return {
+    envName,
+    currentAlias,
+    hasConfigFile,
+    candidates,
+  };
+}
+
 export async function handleOrcaToolCall(orca, payload = {}, options = {}) {
   const {
     name,
@@ -70,17 +105,31 @@ export async function handleOrcaToolCall(orca, payload = {}, options = {}) {
     const remote = parseRemoteCheckout(args.repoPath);
     if (remote || (name === 'desktop_pick_checkout' && parseRemoteCheckout(args.path))) {
       const targetRemote = remote || parseRemoteCheckout(args.path);
-      const [settings, sshConfigAliases] = await Promise.all([
+      const [settings, { entries }, envMatchInfos] = await Promise.all([
         readPluginSettings(orca),
-        readExactSshConfigAliases(options.sshConfigPath),
+        readSshConfigEntries(options.sshConfigPath),
+        listEnvironmentMatchInfos({ orcaCli: options.orcaCli, runCli: options.runCli }),
       ]);
       const { map: sshHostMap } = parseSshHostMap(settings.sshHostMap);
-      const sshAlias = resolveSshAlias(targetRemote.hostName, sshHostMap, sshConfigAliases);
+      let sshGByAlias = new Map();
+      if (!sshHostMap.has(targetRemote.hostName)) {
+        const serverAliases = entries.filter(entry => !entry.isGitHost).map(entry => entry.alias);
+        sshGByAlias = await resolveSshConfigDetails(serverAliases, {
+          ...(options.runSshG ? { runSshG: options.runSshG } : {}),
+        });
+      }
+      const resolved = resolveAutoSshAlias({
+        envName: targetRemote.hostName,
+        envInfo: envMatchInfos.get(targetRemote.hostName) || null,
+        entries,
+        sshGByAlias,
+        explicitMap: sshHostMap,
+      });
       const structuredContent = await handleRemoteToolCall({
         name,
         args,
         remote: targetRemote,
-        sshAlias,
+        sshAlias: resolved.alias,
         locale: args.language || locale,
         runSsh: options.runSsh,
       });
@@ -105,6 +154,7 @@ export async function handleOrcaToolCall(orca, payload = {}, options = {}) {
         orcaCli: options.orcaCli,
         runCli: options.runCli,
         sshConfigPath: options.sshConfigPath,
+        onUpdate: options.onUpdate,
       });
       return { content: [], structuredContent };
     }
@@ -134,7 +184,15 @@ export default function activate(orca) {
   deactivate();
 
   activeDisposables.push(
-    orca.panels.handle('git-workbench.tool', async input => handleOrcaToolCall(orca, input || {})),
+    orca.panels.handle('git-workbench.tool', async input => handleOrcaToolCall(orca, input || {}, {
+      onUpdate: payload => {
+        try {
+          orca.panels.post('projects.updated', payload);
+        } catch {
+          /* Ignore post errors if panel closed during background discovery. */
+        }
+      },
+    })),
   );
 
   activeDisposables.push(
@@ -145,10 +203,42 @@ export default function activate(orca) {
     orca.panels.handle('git-workbench.settings', async () => readPluginSettings(orca)),
   );
 
+  activeDisposables.push(
+    orca.panels.handle('git-workbench.sshCandidates', async input => handleSshCandidates(orca, input || {})),
+  );
+
+  activeDisposables.push(
+    orca.panels.handle('git-workbench.testAndSaveSsh', async input => {
+      const result = await testAndSaveSsh({
+        orca,
+        envName: input?.envName,
+        alias: input?.alias,
+        remotePath: input?.remotePath || '',
+        locale: input?.locale || 'zh-CN',
+        onSaved: () => {
+          clearRemoteDiscoveryCache();
+          clearEnvironmentEndpointsCache();
+          void listOrcaProjects(orca, {
+            git,
+            forceRefresh: true,
+          }).then(fresh => {
+            try {
+              orca.panels.post('projects.updated', fresh);
+            } catch {
+              /* Ignore post failures. */
+            }
+          }).catch(() => {});
+        },
+      });
+      return result;
+    }),
+  );
+
   if (orca.settings?.onDidChange) {
     activeDisposables.push(
       orca.settings.onDidChange(() => {
         clearRemoteDiscoveryCache();
+        clearEnvironmentEndpointsCache();
       }),
     );
   }
@@ -171,6 +261,9 @@ export default function activate(orca) {
 }
 
 export function deactivate() {
+  clearRemoteDiscoveryCache();
+  clearEnvironmentEndpointsCache();
+  clearSshCircuitBreaker();
   while (activeDisposables.length) {
     const disposable = activeDisposables.pop();
     try {

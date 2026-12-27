@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.0
+
+- Add stale-while-revalidate repository snapshot persistence (`projectsSnapshot` in `orca.storage`, 45s snapshot TTL) plus independent `lasting(60s)` caches for `host list`, `environment list`, and per-environment repo/worktree queries, with progressive cold-start loading via `projects.updated`.
+- Add SSH `ControlMaster` connection multiplexing (`ControlPath=~/.ssh/gw-%C`, `ControlPersist=300`, non-Windows only), per-host concurrency limiting (`MAX_SSH_SESSIONS=6`), 20s failure circuit breaker (bypassed by manual test), and lazy remote login shell `PATH` caching (30m success / 5m failure fallback).
+- Upgrade `~/.ssh/config` parsing with recursive `Include` support (loop-guarded, max 32 files) and unique non-loopback endpoint auto-matching via `ssh -G` (5m cache, concurrency 4).
+- Replace the static missing-SSH notice with an interactive SSH setup card that lists `~/.ssh/config` aliases (smartly recommending exact alias or endpoint hostname matches while grouping Git hosting aliases separately), tests connectivity and remote Git repository access on click, saves verified mappings to `sshHostMap` (with `orca.storage` fallback), shows localized diagnostics on failure, and offers a collapsible `~/.ssh/config` template.
+- Format the active remote repository heading cleanly as `host · repo` without duplicate brackets.
+
 ## 0.10.0
 
 - Add native Orca right-sidebar plugin support (`orca-plugin.json` manifest format 2, `trusted-worker`, and a self-contained HTML panel built with `scripts/build-orca-panel.mjs`).

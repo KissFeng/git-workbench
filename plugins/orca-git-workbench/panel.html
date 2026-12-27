@@ -290,6 +290,14 @@
 
   const PREFERENCES_KEY = 'preferences';
   const REPO_UI_STATE_KEY = 'repoUiState';
+  const MANUAL_OPTION_VALUE = '__ORCA_MANUAL_ALIAS__';
+  const SSH_CONFIG_TEMPLATE = [
+    'Host my-server',
+    '  HostName server.example.com',
+    '  User your-user',
+    '  Port 22',
+  ].join('\n');
+
   const uiModel = globalThis.OrcaUiModel || null;
   const workspaceListeners = new Set();
   let currentWorkspaceKey = '';
@@ -298,20 +306,32 @@
   // Cached catalog metadata returned by git_projects for grouping and SSH status badges.
   let catalogProjectsByPath = new Map();
   let catalogHosts = [];
+  let latestPushedCatalog = null;
+  let lastCatalogSignature = '';
+  let suppressNextSourceControlSwitch = false;
+  let syncPingCounter = 0;
+
   let repoUiState = uiModel
     ? uiModel.normalizeRepoUiState(null)
     : { activeHostFilter: 'all', expandedDevices: ['local'], expandedFolders: [], hasSavedDevices: false };
   let repoUiStateLoaded = false;
   let enhancingRepos = false;
   let handlingFeedback = false;
+  let formattingHeading = false;
   let lastErrorText = '';
+  let activeSshNotice = null;
+  let dismissedSshNotice = null;
   let sshNoticeNode = null;
+  let sshReopenBarNode = null;
   let hostFilterBarNode = null;
+  let syncStatusNode = null;
   let loadingHintNode = null;
   let hasLoadedCatalogOnce = false;
   let catalogLoading = false;
+  let isBackgroundSyncing = false;
   let repoListObserver = null;
   let errorObserver = null;
+  let headingObserver = null;
 
   function resolveInitialLocale(locale) {
     if (typeof locale !== 'string' || !locale.trim()) return 'zh-CN';
@@ -320,6 +340,10 @@
 
   function currentLocale() {
     return document.documentElement?.lang || orca.locale || 'zh-CN';
+  }
+
+  function isZh() {
+    return uiModel ? uiModel.isZhLocale(currentLocale()) : /^zh\b/i.test(currentLocale());
   }
 
   function applyThemeScheme(scheme) {
@@ -345,7 +369,8 @@
     return '';
   }
 
-  function emitWorkspaceChange(key) {
+  function emitWorkspaceChange(key, { suppressSwitch = false } = {}) {
+    if (suppressSwitch) suppressNextSourceControlSwitch = true;
     currentWorkspaceKey = key;
     const uris = key ? [key] : [];
     for (const listener of workspaceListeners) {
@@ -421,22 +446,68 @@
       dot.setAttribute('aria-hidden', 'true');
       const label = document.createElement('span');
       label.className = 'orca-loading-text';
-      label.textContent = uiModel?.isZhLocale(currentLocale()) ? '正在发现仓库…' : 'Discovering repositories…';
+      label.textContent = isZh() ? '正在发现仓库…' : 'Discovering repositories…';
       hint.append(dot, label);
       section.insertBefore(hint, list);
       loadingHintNode = hint;
     } else {
       const label = loadingHintNode.querySelector?.('.orca-loading-text');
       if (label) {
-        label.textContent = uiModel?.isZhLocale(currentLocale()) ? '正在发现仓库…' : 'Discovering repositories…';
+        label.textContent = isZh() ? '正在发现仓库…' : 'Discovering repositories…';
       }
     }
+  }
+
+  function updateSyncIndicator() {
+    if (typeof document.getElementById !== 'function') return;
+    const bar = hostFilterBarNode && hostFilterBarNode.isConnected && !hostFilterBarNode.hidden
+      ? hostFilterBarNode
+      : document.getElementById('repositories-section')?.querySelector?.('.sc-region-bar');
+    const shouldShow = isBackgroundSyncing && hasLoadedCatalogOnce;
+    if (!shouldShow || !bar) {
+      if (syncStatusNode) {
+        syncStatusNode.remove();
+        syncStatusNode = null;
+      }
+      return;
+    }
+    if (!syncStatusNode || syncStatusNode.parentElement !== bar) {
+      if (syncStatusNode) syncStatusNode.remove();
+      const indicator = document.createElement('span');
+      indicator.id = 'orca-sync-status';
+      indicator.className = 'orca-sync-status';
+      const dot = document.createElement('span');
+      dot.className = 'orca-sync-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      const label = document.createElement('span');
+      label.className = 'orca-sync-label';
+      label.textContent = isZh() ? '同步中…' : 'Syncing…';
+      indicator.append(dot, label);
+      bar.appendChild(indicator);
+      syncStatusNode = indicator;
+    } else {
+      const label = syncStatusNode.querySelector?.('.orca-sync-label');
+      if (label) label.textContent = isZh() ? '同步中…' : 'Syncing…';
+    }
+  }
+
+  function catalogSignatureOf(structuredContent) {
+    const projects = Array.isArray(structuredContent?.projects) ? structuredContent.projects : [];
+    return JSON.stringify(projects.map(p => [
+      p.path,
+      p.label,
+      p.remoteReady,
+      p.sshAlias,
+      (p.checkouts || []).map(c => [c.path, c.branch]),
+    ]));
   }
 
   function recordCatalogMetadata(structuredContent) {
     if (!structuredContent || typeof structuredContent !== 'object') return;
     hasLoadedCatalogOnce = true;
     catalogLoading = false;
+    isBackgroundSyncing = Boolean(structuredContent.refreshing || structuredContent.discoveringRemote);
+
     const projects = Array.isArray(structuredContent.projects) ? structuredContent.projects : [];
     const nextMap = new Map();
     for (const project of projects) {
@@ -450,14 +521,51 @@
     }
     catalogProjectsByPath = nextMap;
     catalogHosts = Array.isArray(structuredContent.hosts) ? structuredContent.hosts : [];
+    lastCatalogSignature = catalogSignatureOf(structuredContent);
     updateLoadingHint();
+    updateSyncIndicator();
   }
 
-  function copyTextQuietly(text, button, notice) {
+  function handleProjectsUpdatedPush(payload) {
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.projects)) return;
+    const prevSig = lastCatalogSignature;
+    const nextSig = catalogSignatureOf(payload);
+    recordCatalogMetadata(payload);
+    latestPushedCatalog = { content: [], structuredContent: payload };
+    scheduleRepoGrouping();
+
+    if (prevSig !== nextSig) {
+      // Silently trigger panel.js refreshProjects() without changing active checkout or scrolling.
+      emitWorkspaceChange(`${currentWorkspaceKey || 'local'}::sync::${++syncPingCounter}`, { suppressSwitch: true });
+    }
+  }
+
+  function formatCurrentProjectHeading() {
+    if (formattingHeading || typeof document.getElementById !== 'function') return;
+    const heading = document.getElementById('current-project');
+    if (!heading) return;
+    const text = (heading.textContent || '').trim();
+    const match = /^\[([^\]]+)\]\s+(.+)$/.exec(text);
+    if (!match) return;
+    formattingHeading = true;
+    if (headingObserver) headingObserver.disconnect();
+    try {
+      const formatted = `${match[1]} · ${match[2]}`;
+      heading.textContent = formatted;
+      heading.title = formatted;
+    } finally {
+      if (headingObserver) {
+        headingObserver.observe(heading, { childList: true, characterData: true, subtree: true });
+      }
+      formattingHeading = false;
+    }
+  }
+
+  function copyTextQuietly(text, button, copiedLabel, idleLabel) {
     const done = () => {
-      button.textContent = notice.copiedLabel;
+      button.textContent = copiedLabel;
       setTimeout(() => {
-        if (button.isConnected) button.textContent = notice.copyLabel;
+        if (button.isConnected) button.textContent = idleLabel;
       }, 1800);
     };
     if (navigator?.clipboard?.writeText) {
@@ -499,7 +607,7 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'orca-error-close';
-    btn.setAttribute('aria-label', uiModel?.isZhLocale(currentLocale()) ? '关闭错误' : 'Dismiss error');
+    btn.setAttribute('aria-label', isZh() ? '关闭错误' : 'Dismiss error');
     btn.textContent = '×';
     btn.addEventListener('click', event => {
       event.stopPropagation();
@@ -509,18 +617,67 @@
     errorEl.appendChild(btn);
   }
 
-  function hideSshNotice() {
+  function removeReopenBar() {
+    if (sshReopenBarNode) {
+      sshReopenBarNode.remove();
+      sshReopenBarNode = null;
+    }
+  }
+
+  function showReopenBar(notice) {
+    const { changesSection, changesBody } = ensureChangesFeedbackPlacement();
+    if (!changesSection || !changesBody) return;
+    removeReopenBar();
+
+    const bar = document.createElement('div');
+    bar.id = 'orca-ssh-reopen-bar';
+    bar.className = 'orca-ssh-reopen-bar';
+    const text = document.createElement('span');
+    text.textContent = isZh() ? `未配置 SSH · ${notice.envName}` : `No SSH · ${notice.envName}`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'orca-ssh-reopen-btn';
+    btn.textContent = isZh() ? '配置 SSH' : 'Configure SSH';
+    btn.addEventListener('click', () => {
+      dismissedSshNotice = null;
+      removeReopenBar();
+      showSshSetupCard(notice);
+    });
+    bar.append(text, btn);
+    changesSection.insertBefore(bar, changesBody);
+    sshReopenBarNode = bar;
+  }
+
+  function hideSshNotice({ clearActive = false } = {}) {
     if (sshNoticeNode) {
       sshNoticeNode.remove();
       sshNoticeNode = null;
     }
+    removeReopenBar();
+    if (clearActive) {
+      activeSshNotice = null;
+      dismissedSshNotice = null;
+    }
   }
 
-  function showSshNotice(notice) {
+  function buildSelectOption(value, label) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = label;
+    return opt;
+  }
+
+  function showSshSetupCard(notice) {
     const { changesSection, changesBody } = ensureChangesFeedbackPlacement();
     if (!changesSection || !changesBody) return;
-    hideSshNotice();
+    activeSshNotice = notice;
+    if (sshNoticeNode) {
+      sshNoticeNode.remove();
+      sshNoticeNode = null;
+    }
+    removeReopenBar();
 
+    const zh = isZh();
     const card = document.createElement('div');
     card.id = 'orca-ssh-notice';
     card.className = 'orca-ssh-notice';
@@ -530,35 +687,204 @@
     header.className = 'orca-ssh-notice-header';
     const title = document.createElement('span');
     title.className = 'orca-ssh-notice-title';
-    title.textContent = notice.title;
+    title.textContent = zh ? `连接「${notice.envName}」的 SSH 主机` : `Connect SSH host for "${notice.envName}"`;
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'orca-ssh-notice-close';
-    closeBtn.setAttribute('aria-label', notice.dismissLabel);
+    closeBtn.setAttribute('aria-label', zh ? '关闭提示' : 'Dismiss');
     closeBtn.textContent = '×';
-    closeBtn.addEventListener('click', () => hideSshNotice());
+    closeBtn.addEventListener('click', () => {
+      dismissedSshNotice = notice;
+      if (sshNoticeNode) {
+        sshNoticeNode.remove();
+        sshNoticeNode = null;
+      }
+      showReopenBar(notice);
+    });
     header.append(title, closeBtn);
 
     const detail = document.createElement('p');
     detail.className = 'orca-ssh-notice-detail';
-    detail.textContent = notice.detail;
+    detail.textContent = zh
+      ? `选择本机 ~/.ssh/config 中的别名以读取 ${notice.remotePath}`
+      : `Select an alias from ~/.ssh/config to access ${notice.remotePath}`;
 
-    const actions = document.createElement('div');
-    actions.className = 'orca-ssh-notice-actions';
-    const code = document.createElement('code');
-    code.className = 'orca-ssh-notice-code';
-    code.textContent = notice.example;
-    code.title = notice.example;
+    const controls = document.createElement('div');
+    controls.className = 'orca-ssh-controls';
+
+    const select = document.createElement('select');
+    select.className = 'orca-ssh-select';
+    select.setAttribute('aria-label', zh ? '选择 SSH 别名' : 'Select SSH alias');
+    select.appendChild(buildSelectOption('', zh ? '正在读取 SSH 配置…' : 'Loading SSH aliases…'));
+    select.disabled = true;
+
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'orca-ssh-test-btn';
+    testBtn.textContent = zh ? '测试并保存' : 'Test & Save';
+    testBtn.disabled = true;
+
+    const manualInput = document.createElement('input');
+    manualInput.type = 'text';
+    manualInput.className = 'orca-ssh-manual-input';
+    manualInput.placeholder = zh ? '输入 ~/.ssh/config 别名或 user@host' : 'Enter SSH alias or user@host';
+    manualInput.hidden = true;
+
+    const statusLine = document.createElement('p');
+    statusLine.className = 'orca-ssh-status';
+    statusLine.dataset.tone = 'muted';
+    statusLine.hidden = true;
+
+    const setStatus = (text, tone = 'muted') => {
+      statusLine.textContent = text;
+      statusLine.dataset.tone = tone;
+      statusLine.hidden = !text;
+    };
+
+    const selectedAlias = () => (select.value === MANUAL_OPTION_VALUE ? manualInput.value.trim() : select.value.trim());
+    const syncBtnState = () => {
+      testBtn.disabled = !selectedAlias();
+    };
+
+    select.addEventListener('change', () => {
+      manualInput.hidden = select.value !== MANUAL_OPTION_VALUE;
+      if (!manualInput.hidden) manualInput.focus();
+      setStatus('');
+      syncBtnState();
+    });
+    manualInput.addEventListener('input', syncBtnState);
+
+    testBtn.addEventListener('click', async () => {
+      const alias = selectedAlias();
+      if (!alias) return;
+      testBtn.disabled = true;
+      select.disabled = true;
+      manualInput.disabled = true;
+      testBtn.textContent = zh ? '测试中…' : 'Testing…';
+      setStatus(zh ? `正在验证 ${alias}…` : `Testing ${alias}…`, 'muted');
+      try {
+        const res = await orca.plugin.request('git-workbench.testAndSaveSsh', {
+          envName: notice.envName,
+          alias,
+          remotePath: notice.remotePath,
+          locale: currentLocale(),
+        });
+        if (!card.isConnected) return;
+        if (res?.ok) {
+          card.dataset.state = 'ok';
+          const savedNote = res.savedVia === 'storage'
+            ? (zh ? '（已保存到插件存储）' : ' (saved to plugin storage)')
+            : '';
+          setStatus((zh ? `已连接并保存：${notice.envName} → ${alias}` : `Connected & saved: ${notice.envName} → ${alias}`) + savedNote, 'ok');
+          // Trigger retry refresh on the active remote repository.
+          setTimeout(() => {
+            if (card.isConnected) {
+              hideSshNotice({ clearActive: true });
+              document.getElementById('refresh')?.click?.();
+            }
+          }, 600);
+          return;
+        }
+        setStatus(String(res?.message || (zh ? 'SSH 测试失败。' : 'SSH test failed.')), 'error');
+      } catch (error) {
+        if (!card.isConnected) return;
+        setStatus(String(error?.message || (zh ? 'SSH 测试失败。' : 'SSH test failed.')), 'error');
+      } finally {
+        if (card.isConnected && card.dataset.state !== 'ok') {
+          testBtn.textContent = zh ? '测试并保存' : 'Test & Save';
+          select.disabled = false;
+          manualInput.disabled = false;
+          syncBtnState();
+        }
+      }
+    });
+
+    controls.append(select, testBtn);
+
+    // Collapsible generic ~/.ssh/config template help.
+    const help = document.createElement('div');
+    help.className = 'orca-ssh-help';
+    const helpToggle = document.createElement('button');
+    helpToggle.type = 'button';
+    helpToggle.className = 'orca-ssh-help-toggle';
+    helpToggle.setAttribute('aria-expanded', 'false');
+    helpToggle.textContent = zh ? '▸ 没有看到目标主机？查看配置示例' : '▸ Host missing? View config template';
+
+    const helpBody = document.createElement('div');
+    helpBody.className = 'orca-ssh-help-body';
+    helpBody.hidden = true;
+    const pre = document.createElement('pre');
+    pre.className = 'orca-ssh-template';
+    pre.textContent = SSH_CONFIG_TEMPLATE;
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
-    copyBtn.className = 'orca-ssh-notice-copy';
-    copyBtn.textContent = notice.copyLabel;
-    copyBtn.addEventListener('click', () => copyTextQuietly(notice.example, copyBtn, notice));
-    actions.append(code, copyBtn);
+    copyBtn.className = 'orca-ssh-copy-btn';
+    const copyLabel = zh ? '复制模板' : 'Copy template';
+    const copiedLabel = zh ? '已复制' : 'Copied';
+    copyBtn.textContent = copyLabel;
+    copyBtn.addEventListener('click', () => copyTextQuietly(SSH_CONFIG_TEMPLATE, copyBtn, copiedLabel, copyLabel));
+    helpBody.append(pre, copyBtn);
 
-    card.append(header, detail, actions);
+    helpToggle.addEventListener('click', () => {
+      const open = helpBody.hidden;
+      helpBody.hidden = !open;
+      helpToggle.setAttribute('aria-expanded', String(open));
+      helpToggle.textContent = zh
+        ? `${open ? '▾' : '▸'} 没有看到目标主机？查看配置示例`
+        : `${open ? '▾' : '▸'} Host missing? View config template`;
+    });
+    help.append(helpToggle, helpBody);
+
+    card.append(header, detail, controls, manualInput, statusLine, help);
     changesSection.insertBefore(card, changesBody);
     sshNoticeNode = card;
+
+    // Fetch SSH candidates asynchronously from the worker (local metadata only, zero SSH traffic).
+    orca.plugin?.request?.('git-workbench.sshCandidates', { envName: notice.envName })
+      .then(data => {
+        if (!card.isConnected) return;
+        const candidates = Array.isArray(data?.candidates) ? data.candidates : [];
+        const servers = candidates.filter(item => !item.isGitHost);
+        const gitHosts = candidates.filter(item => item.isGitHost);
+        select.replaceChildren();
+
+        const formatOptLabel = item => {
+          const hostSuffix = item.hostName && item.hostName !== item.alias ? ` (${item.hostName})` : '';
+          const recSuffix = item.recommended ? (zh ? ' · 推荐' : ' · Recommended') : '';
+          return `${item.alias}${hostSuffix}${recSuffix}`;
+        };
+
+        for (const item of servers) {
+          select.appendChild(buildSelectOption(item.alias, formatOptLabel(item)));
+        }
+        if (gitHosts.length) {
+          const group = document.createElement('optgroup');
+          group.label = zh ? '代码托管 / 其他' : 'Git hosts / Other';
+          for (const item of gitHosts) {
+            group.appendChild(buildSelectOption(item.alias, formatOptLabel(item)));
+          }
+          select.appendChild(group);
+        }
+        select.appendChild(buildSelectOption(MANUAL_OPTION_VALUE, zh ? '手动输入其他别名…' : 'Enter alias manually…'));
+
+        if (servers.length) {
+          select.value = servers[0].alias;
+          manualInput.hidden = true;
+        } else {
+          select.value = MANUAL_OPTION_VALUE;
+          manualInput.hidden = false;
+        }
+        select.disabled = false;
+        syncBtnState();
+      })
+      .catch(() => {
+        if (!card.isConnected) return;
+        select.replaceChildren(buildSelectOption(MANUAL_OPTION_VALUE, zh ? '手动输入其他别名…' : 'Enter alias manually…'));
+        select.value = MANUAL_OPTION_VALUE;
+        manualInput.hidden = false;
+        select.disabled = false;
+        syncBtnState();
+      });
   }
 
   function handleErrorElementUpdate() {
@@ -582,9 +908,13 @@
       const notice = uiModel?.parseMissingSshNotice(rawText, currentLocale());
       if (notice) {
         errorEl.hidden = true;
-        showSshNotice(notice);
+        if (dismissedSshNotice && dismissedSshNotice.envName === notice.envName && dismissedSshNotice.remotePath === notice.remotePath) {
+          showReopenBar(notice);
+        } else {
+          showSshSetupCard(notice);
+        }
       } else {
-        hideSshNotice();
+        hideSshNotice({ clearActive: true });
         ensureErrorDismissButton(errorEl);
       }
     } finally {
@@ -608,7 +938,7 @@
         bar.id = 'orca-host-filter';
         bar.className = 'orca-host-filter';
         bar.setAttribute('role', 'toolbar');
-        bar.setAttribute('aria-label', uiModel?.isZhLocale(currentLocale()) ? '按设备筛选' : 'Filter by host');
+        bar.setAttribute('aria-label', isZh() ? '按设备筛选' : 'Filter by host');
         bar.hidden = true;
         section.insertBefore(bar, list);
         hostFilterBarNode = bar;
@@ -623,9 +953,10 @@
     if (groups.length < 2) {
       bar.hidden = true;
       bar.replaceChildren?.();
+      updateSyncIndicator();
       return;
     }
-    const zh = uiModel.isZhLocale(currentLocale());
+    const zh = isZh();
     const totalCount = groups.reduce((sum, group) => sum + group.count, 0);
     const pills = [
       { key: 'all', label: zh ? '全部' : 'All', count: totalCount },
@@ -658,6 +989,7 @@
       });
       bar.appendChild(btn);
     }
+    updateSyncIndicator();
   }
 
   function collectRepoUnits(list) {
@@ -948,15 +1280,29 @@
       handleErrorElementUpdate();
     }
 
+    const heading = document.getElementById('current-project');
+    if (heading && !headingObserver) {
+      headingObserver = new MutationObserver(() => {
+        formatCurrentProjectHeading();
+      });
+      headingObserver.observe(heading, { childList: true, characterData: true, subtree: true });
+      formatCurrentProjectHeading();
+    }
+
     const langObserver = new MutationObserver(() => {
-      if (lastErrorText) {
+      if (activeSshNotice && sshNoticeNode) {
+        showSshSetupCard(activeSshNotice);
+      } else if (dismissedSshNotice && sshReopenBarNode) {
+        showReopenBar(dismissedSshNotice);
+      } else if (lastErrorText) {
         const notice = uiModel?.parseMissingSshNotice(lastErrorText, currentLocale());
-        if (notice) showSshNotice(notice);
+        if (notice) showSshSetupCard(notice);
       }
       if (hostFilterBarNode) {
-        hostFilterBarNode.setAttribute('aria-label', uiModel?.isZhLocale(currentLocale()) ? '按设备筛选' : 'Filter by host');
+        hostFilterBarNode.setAttribute('aria-label', isZh() ? '按设备筛选' : 'Filter by host');
       }
       updateLoadingHint();
+      updateSyncIndicator();
       scheduleRepoGrouping();
     });
     if (document.documentElement) {
@@ -998,6 +1344,14 @@
 
   orca.on?.('workspace.changed', payload => {
     emitWorkspaceChange(workspaceKeyFrom(payload?.context));
+  });
+
+  orca.plugin?.on?.('projects.updated', payload => {
+    handleProjectsUpdatedPush(payload);
+  });
+
+  orca.on?.('projects.updated', payload => {
+    handleProjectsUpdatedPush(payload);
   });
 
   if (typeof document.addEventListener === 'function') {
@@ -1070,11 +1424,28 @@
         const parsed = typeof options.body === 'string' ? JSON.parse(options.body) : (options.body || {});
         const toolName = parsed.name;
         const toolArgs = parsed.arguments || {};
+
+        if (toolName === 'source_control_panel' && suppressNextSourceControlSwitch) {
+          suppressNextSourceControlSwitch = false;
+          return jsonResponse(200, { content: [], structuredContent: {} });
+        }
+
+        if (toolName === 'git_projects' && latestPushedCatalog && !pendingForceRefresh) {
+          const pushed = latestPushedCatalog;
+          latestPushedCatalog = null;
+          return jsonResponse(200, pushed);
+        }
+
         const forceRefresh = toolName === 'git_projects' && pendingForceRefresh;
         if (forceRefresh) pendingForceRefresh = false;
-        if (toolName === 'git_projects' && !hasLoadedCatalogOnce) {
-          catalogLoading = true;
-          updateLoadingHint();
+        if (toolName === 'git_projects') {
+          if (!hasLoadedCatalogOnce) {
+            catalogLoading = true;
+            updateLoadingHint();
+          } else {
+            isBackgroundSyncing = true;
+            updateSyncIndicator();
+          }
         }
         const timeoutMs = toolTimeoutMs(toolName, toolArgs);
         try {
@@ -1093,14 +1464,16 @@
             recordCatalogMetadata(result.structuredContent);
             scheduleRepoGrouping();
           } else if (['source_control_panel', 'git_status'].includes(toolName) && result?.structuredContent?.checkout) {
-            hideSshNotice();
+            hideSshNotice({ clearActive: true });
           }
           return jsonResponse(200, result);
         } catch (error) {
           if (toolName === 'git_projects') {
             hasLoadedCatalogOnce = true;
             catalogLoading = false;
+            isBackgroundSyncing = false;
             updateLoadingHint();
+            updateSyncIndicator();
           }
           if (error?.name === 'AbortError' || error?.code === 'cancelled') {
             const abortError = new Error('Aborted');
@@ -1839,6 +2212,10 @@ body, .sc-app, #action-dialog {
   --orca-warn-bg: light-dark(#fff8e6, #2d2515);
   --orca-warn-border: light-dark(#e8c97a, #6c5523);
   --orca-warn-fg: light-dark(#7a5410, #f2cf7e);
+  --orca-ok-bg: light-dark(#eaf7ef, #193126);
+  --orca-ok-border: light-dark(#97d6b1, #2e6d50);
+  --orca-ok-fg: light-dark(#19704f, #8ce0b9);
+  --orca-err-fg: light-dark(#a42538, #ff9eac);
   --orca-ready-dot: light-dark(#19704f, #5fd3a1);
   --orca-ssh-dot: light-dark(#1d6fa5, #6bc2ff);
   --orca-missing-dot: light-dark(#b37b16, #e5b75a);
@@ -1879,7 +2256,7 @@ kbd {
   overflow: auto;
 }
 .sc-workspace-feedback .sc-workspace-error {
-  border: 1px solid color-mix(in srgb, light-dark(#a42538, #ff9eac) 35%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--orca-err-fg) 35%, var(--border));
   position: relative;
   padding-right: 26px !important;
 }
@@ -1911,17 +2288,21 @@ kbd {
   background: color-mix(in srgb, currentColor 14%, transparent);
 }
 
-/* Calm amber setup notice for remote environments without an SSH alias. */
+/* Interactive SSH setup card for remote environments without an SSH alias. */
 .orca-ssh-notice {
   margin: 6px 6px 2px;
-  padding: 8px 10px;
-  border-radius: 7px;
+  padding: 9px 10px;
+  border-radius: 8px;
   border: 1px solid var(--orca-warn-border);
   background: var(--orca-warn-bg);
-  color: var(--orca-warn-fg);
+  color: var(--text);
   font-size: 11.5px;
   line-height: 1.45;
   flex: 0 0 auto;
+}
+.orca-ssh-notice[data-state="ok"] {
+  border-color: var(--orca-ok-border);
+  background: var(--orca-ok-bg);
 }
 .orca-ssh-notice-header {
   display: flex;
@@ -1933,6 +2314,9 @@ kbd {
   font-weight: 600;
   color: var(--orca-warn-fg);
   overflow-wrap: anywhere;
+}
+.orca-ssh-notice[data-state="ok"] .orca-ssh-notice-title {
+  color: var(--orca-ok-fg);
 }
 .orca-ssh-notice-close {
   width: 20px;
@@ -1951,43 +2335,135 @@ kbd {
   background: color-mix(in srgb, var(--orca-warn-fg) 14%, transparent);
 }
 .orca-ssh-notice-detail {
-  margin: 4px 0 6px;
-  color: var(--text);
-  opacity: 0.88;
+  margin: 3px 0 7px;
+  color: var(--muted);
+  font-size: 11px;
   overflow-wrap: anywhere;
 }
-.orca-ssh-notice-actions {
+.orca-ssh-controls {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
 }
-.orca-ssh-notice-code {
-  flex: 1 1 auto;
+.orca-ssh-select,
+.orca-ssh-manual-input {
+  flex: 1 1 140px;
   min-width: 0;
-  padding: 3px 6px;
-  border-radius: 4px;
-  border: 1px solid color-mix(in srgb, var(--orca-warn-border) 75%, transparent);
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  height: 27px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
   color: var(--text);
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: 11.5px;
+}
+.orca-ssh-manual-input {
+  flex: 1 1 100%;
+  margin-top: 5px;
+}
+.orca-ssh-test-btn {
+  flex: 0 0 auto;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--accent);
+  color: light-dark(#fff, #0d241a);
+  font-size: 11.5px;
+  font-weight: 600;
   white-space: nowrap;
 }
-.orca-ssh-notice-copy {
+.orca-ssh-test-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  background: var(--accent);
+}
+.orca-ssh-status {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.orca-ssh-status[data-tone="error"] {
+  color: var(--orca-err-fg);
+}
+.orca-ssh-status[data-tone="ok"] {
+  color: var(--orca-ok-fg);
+  font-weight: 550;
+}
+.orca-ssh-status[data-tone="muted"] {
+  color: var(--muted);
+}
+.orca-ssh-help {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--orca-warn-border) 50%, transparent);
+}
+.orca-ssh-help-toggle {
+  padding: 2px 0;
+  font-size: 11px;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.orca-ssh-help-toggle:hover {
+  background: transparent;
+  color: var(--text);
+}
+.orca-ssh-help-body {
+  margin-top: 5px;
+}
+.orca-ssh-template {
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--text);
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+  font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+.orca-ssh-copy-btn {
+  margin-top: 5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.orca-ssh-copy-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+/* Compact reopen chip shown after dismissing the SSH setup card. */
+.orca-ssh-reopen-bar {
+  margin: 5px 6px 2px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--orca-warn-border) 70%, transparent);
+  background: var(--orca-warn-bg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--orca-warn-fg);
   flex: 0 0 auto;
-  padding: 3px 8px;
+}
+.orca-ssh-reopen-btn {
+  padding: 1px 7px;
   border-radius: 4px;
   border: 1px solid var(--orca-warn-border);
-  background: color-mix(in srgb, var(--surface) 80%, transparent);
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
   color: var(--orca-warn-fg);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 550;
   white-space: nowrap;
-}
-.orca-ssh-notice-copy:hover {
-  background: color-mix(in srgb, var(--orca-warn-fg) 14%, var(--surface));
 }
 
 /* Top device filter pill bar (visible when 2+ hosts are discovered). */
@@ -2039,6 +2515,59 @@ kbd {
   font-size: 10px;
   opacity: 0.78;
   font-variant-numeric: tabular-nums;
+}
+
+/* Lightweight background sync indicator. */
+.orca-sync-status {
+  margin-inline-start: auto;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.orca-sync-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: orca-pulse 1.1s ease-in-out infinite;
+}
+
+/* Subtle loading state while initial repository discovery is in flight. */
+.sc-repositories[data-collapsed="true"] .orca-loading-hint {
+  display: none !important;
+}
+.orca-loading-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  pointer-events: none;
+  flex: 0 0 auto;
+}
+.orca-loading-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex: 0 0 6px;
+  animation: orca-pulse 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .orca-loading-dot,
+  .orca-sync-dot {
+    animation: none;
+  }
+}
+@keyframes orca-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
 }
 
 /* Grouped repository layout: Device -> Optional Folder -> Repo -> Worktree. */
@@ -2149,38 +2678,6 @@ kbd {
 .orca-device-body {
   padding-inline-start: 6px;
 }
-/* Subtle loading state while initial repository discovery is in flight. */
-.sc-repositories[data-collapsed="true"] .orca-loading-hint {
-  display: none !important;
-}
-.orca-loading-hint {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  font-size: 11.5px;
-  color: var(--muted);
-  pointer-events: none;
-  flex: 0 0 auto;
-}
-.orca-loading-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--muted);
-  flex: 0 0 6px;
-  animation: orca-pulse 1.2s ease-in-out infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .orca-loading-dot {
-    animation: none;
-  }
-}
-@keyframes orca-pulse {
-  0%, 100% { opacity: 0.35; }
-  50% { opacity: 1; }
-}
-
 .orca-folder-group {
   margin-top: 1px;
 }
@@ -6209,7 +6706,7 @@ initializeWorkbench();
         }
       });
     } else {
-      const host = await request('ui/initialize', { appInfo: { name: 'Git Workbench', version: '0.10.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
+      const host = await request('ui/initialize', { appInfo: { name: 'Git Workbench', version: '0.11.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       state.hostContext = host.hostContext || {}; if (state.hostContext.theme) document.documentElement.style.colorScheme = state.hostContext.theme;
       window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized' }, '*');
       preferences = window.openai?.widgetState;

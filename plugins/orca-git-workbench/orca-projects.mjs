@@ -4,17 +4,26 @@ import { existsSync } from 'node:fs';
 import { readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { createLastingCache } from './lasting-cache.mjs';
 import {
   encodeRemoteCheckout,
   parseSshHostMap,
-  readExactSshConfigAliases,
   readPluginSettings,
-  resolveSshAlias,
+  readSshConfigEntries,
+  resolveAutoSshAlias,
 } from './remote-config.mjs';
+import {
+  clearEnvironmentEndpointsCache,
+  clearSshGCache,
+  listEnvironmentMatchInfos,
+  resolveSshConfigDetails,
+} from './remote-git.mjs';
 
 export const RECENT_CHECKOUTS_KEY = 'recentCheckouts';
+export const PROJECTS_SNAPSHOT_KEY = 'projectsSnapshot';
 const MAX_RECENT_CHECKOUTS = 50;
-const REMOTE_CACHE_TTL_MS = 10_000;
+const REMOTE_CACHE_TTL_MS = 45_000;
+const LASTING_DISCOVERY_TTL_MS = 60_000;
 const DEFAULT_CLI_TIMEOUT_MS = 6_000;
 const DEFAULT_NESTED_MAX_DEPTH = 2;
 const DEFAULT_NESTED_MAX_REPOS = 50;
@@ -38,10 +47,88 @@ const SKIP_SCAN_DIRS = new Set([
   '.mypy_cache',
 ]);
 
-let remoteCache = { timestamp: 0, settingsKey: '', data: null };
+let hostListCaches = new Map();
+let envDiscoveryCaches = new Map();
+let snapshotCache = { timestamp: 0, settingsKey: '', data: null };
+let backgroundRefreshPromise = null;
 
 export function clearRemoteDiscoveryCache() {
-  remoteCache = { timestamp: 0, settingsKey: '', data: null };
+  for (const cache of hostListCaches.values()) cache.clear();
+  hostListCaches.clear();
+  for (const pair of envDiscoveryCaches.values()) {
+    pair.repoCache.clear();
+    pair.wtCache.clear();
+  }
+  envDiscoveryCaches.clear();
+  clearEnvironmentEndpointsCache();
+  clearSshGCache();
+  snapshotCache = { timestamp: 0, settingsKey: '', data: null };
+}
+
+function getHostListCache(orcaCli, runCli, timeoutMs) {
+  let cache = hostListCaches.get(orcaCli);
+  if (!cache || runCli !== defaultRunCli) {
+    cache = createLastingCache(LASTING_DISCOVERY_TTL_MS, async () => {
+      const { stdout } = await runCli(orcaCli, ['host', 'list', '--json'], { timeout: timeoutMs });
+      const parsed = parseJsonSafe(stdout);
+      const list = parsed?.result?.hosts ?? parsed?.hosts;
+      return Array.isArray(list) ? list : [];
+    });
+    if (runCli === defaultRunCli) hostListCaches.set(orcaCli, cache);
+  }
+  return cache;
+}
+
+function getEnvCaches(orcaCli, envName, runCli, timeoutMs) {
+  const key = `${orcaCli}::${envName}`;
+  let pair = envDiscoveryCaches.get(key);
+  if (!pair || runCli !== defaultRunCli) {
+    pair = {
+      repoCache: createLastingCache(LASTING_DISCOVERY_TTL_MS, async () => {
+        const { stdout } = await runCli(orcaCli, ['repo', 'list', '--environment', envName, '--json'], { timeout: timeoutMs });
+        const parsed = parseJsonSafe(stdout);
+        return Array.isArray(parsed?.result?.repos) ? parsed.result.repos : [];
+      }),
+      wtCache: createLastingCache(LASTING_DISCOVERY_TTL_MS, async () => {
+        const { stdout } = await runCli(orcaCli, ['worktree', 'ps', '--environment', envName, '--json'], { timeout: timeoutMs });
+        const parsed = parseJsonSafe(stdout);
+        return Array.isArray(parsed?.result?.worktrees) ? parsed.result.worktrees : [];
+      }),
+    };
+    if (runCli === defaultRunCli) envDiscoveryCaches.set(key, pair);
+  }
+  return pair;
+}
+
+export async function readProjectsSnapshot(storage) {
+  if (snapshotCache.data) return snapshotCache.data;
+  if (!storage?.get) return null;
+  try {
+    const raw = await storage.get(PROJECTS_SNAPSHOT_KEY);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (!Array.isArray(raw.projects)) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeProjectsSnapshot(storage, payload, settingsKey = '') {
+  const snapshot = {
+    projects: payload.projects,
+    hosts: payload.hosts,
+    homeDirectory: payload.homeDirectory,
+    discovery: payload.discovery,
+    updatedAt: Date.now(),
+  };
+  snapshotCache = { timestamp: snapshot.updatedAt, settingsKey, data: snapshot };
+  if (!storage?.set) return snapshot;
+  try {
+    await storage.set(PROJECTS_SNAPSHOT_KEY, snapshot);
+  } catch {
+    /* Non-fatal: snapshot persistence is best-effort. */
+  }
+  return snapshot;
 }
 
 export function isLocalHost(hostId) {
@@ -307,25 +394,15 @@ export async function discoverRemoteHostsAndRepos({
   runCli = defaultRunCli,
   timeoutMs = DEFAULT_CLI_TIMEOUT_MS,
   sshHostMap = new Map(),
-  sshConfigAliases = new Set(),
+  sshConfigEntries = [],
+  sshGByAlias = new Map(),
+  envMatchInfos = new Map(),
   forceRefresh = false,
 } = {}) {
-  const settingsKey = JSON.stringify([
-    orcaCli,
-    [...sshHostMap.entries()].sort(),
-    [...sshConfigAliases].sort(),
-  ]);
-  const now = Date.now();
-  if (!forceRefresh && remoteCache.data && remoteCache.settingsKey === settingsKey && (now - remoteCache.timestamp) < REMOTE_CACHE_TTL_MS) {
-    return remoteCache.data;
-  }
-
   let hostRows = [];
   try {
-    const { stdout } = await runCli(orcaCli, ['host', 'list', '--json'], { timeout: timeoutMs });
-    const parsed = parseJsonSafe(stdout);
-    const list = parsed?.result?.hosts ?? parsed?.hosts;
-    if (Array.isArray(list)) hostRows = list;
+    const hostCache = getHostListCache(orcaCli, runCli, timeoutMs);
+    hostRows = await hostCache.get({ force: forceRefresh });
   } catch {
     return { hosts: [], projects: [], warning: null };
   }
@@ -333,29 +410,35 @@ export async function discoverRemoteHostsAndRepos({
   const remoteHosts = hostRows
     .filter(host => host && (host.kind === 'environment' || host.kind === 'ssh') && typeof host.name === 'string' && host.name)
     .map(host => {
-      const sshAlias = resolveSshAlias(host.name, sshHostMap, sshConfigAliases);
+      const resolved = resolveAutoSshAlias({
+        envName: host.name,
+        envInfo: envMatchInfos.get(host.name) || null,
+        entries: sshConfigEntries,
+        sshGByAlias,
+        explicitMap: sshHostMap,
+      });
       return {
         id: host.id || host.name,
         name: host.name,
         kind: host.kind,
         platform: host.platform || null,
         connected: typeof host.connected === 'boolean' ? host.connected : null,
-        sshAlias,
-        remoteReady: Boolean(sshAlias),
+        sshAlias: resolved.alias,
+        sshSource: resolved.source,
+        remoteReady: Boolean(resolved.alias),
       };
     });
 
   const envHosts = remoteHosts.filter(host => host.kind === 'environment');
   const envResults = await Promise.allSettled(envHosts.map(async host => {
+    const { repoCache, wtCache } = getEnvCaches(orcaCli, host.name, runCli, timeoutMs);
     const [reposRes, wtRes] = await Promise.allSettled([
-      runCli(orcaCli, ['repo', 'list', '--environment', host.name, '--json'], { timeout: timeoutMs }),
-      runCli(orcaCli, ['worktree', 'ps', '--environment', host.name, '--json'], { timeout: timeoutMs }),
+      repoCache.get({ force: forceRefresh }),
+      wtCache.get({ force: forceRefresh }),
     ]);
 
-    const reposPayload = reposRes.status === 'fulfilled' ? parseJsonSafe(reposRes.value.stdout) : null;
-    const wtPayload = wtRes.status === 'fulfilled' ? parseJsonSafe(wtRes.value.stdout) : null;
-    const repoRows = Array.isArray(reposPayload?.result?.repos) ? reposPayload.result.repos : [];
-    const wtRows = Array.isArray(wtPayload?.result?.worktrees) ? wtPayload.result.worktrees : [];
+    const repoRows = reposRes.status === 'fulfilled' && Array.isArray(reposRes.value) ? reposRes.value : [];
+    const wtRows = wtRes.status === 'fulfilled' && Array.isArray(wtRes.value) ? wtRes.value : [];
 
     const repoMap = new Map();
     const repoNameToKey = new Map();
@@ -374,6 +457,7 @@ export async function discoverRemoteHostsAndRepos({
         hostName: host.name,
         hostKind: 'environment',
         sshAlias: host.sshAlias,
+        sshSource: host.sshSource,
         remoteReady: host.remoteReady,
         sshReady: host.remoteReady,
         folderGroup: null,
@@ -395,6 +479,7 @@ export async function discoverRemoteHostsAndRepos({
         hostName: host.name,
         hostKind: 'environment',
         sshAlias: host.sshAlias,
+        sshSource: host.sshSource,
         remoteReady: host.remoteReady,
         sshReady: host.remoteReady,
       };
@@ -420,6 +505,7 @@ export async function discoverRemoteHostsAndRepos({
           hostName: host.name,
           hostKind: 'environment',
           sshAlias: host.sshAlias,
+          sshSource: host.sshSource,
           remoteReady: host.remoteReady,
           sshReady: host.remoteReady,
           folderGroup: null,
@@ -430,7 +516,6 @@ export async function discoverRemoteHostsAndRepos({
       }
     }
 
-    // Ensure every registered git repo shows up even if worktree ps did not list an entry.
     for (const project of repoMap.values()) {
       if (!project.checkouts.length) {
         project.checkouts.push({
@@ -439,6 +524,7 @@ export async function discoverRemoteHostsAndRepos({
           hostName: host.name,
           hostKind: 'environment',
           sshAlias: host.sshAlias,
+          sshSource: host.sshSource,
           remoteReady: host.remoteReady,
           sshReady: host.remoteReady,
         });
@@ -453,9 +539,7 @@ export async function discoverRemoteHostsAndRepos({
     if (settled.status === 'fulfilled') remoteProjects.push(...settled.value);
   }
 
-  const data = { hosts: remoteHosts, projects: remoteProjects, warning: null };
-  remoteCache = { timestamp: Date.now(), settingsKey, data };
-  return data;
+  return { hosts: remoteHosts, projects: remoteProjects, warning: null };
 }
 
 export async function listOrcaProjects(orca, {
@@ -463,17 +547,184 @@ export async function listOrcaProjects(orca, {
   forceRefresh = false,
   orcaCli = process.env.ORCA_CLI_COMMAND || 'orca',
   runCli = defaultRunCli,
+  runSshG,
   sshConfigPath,
   settingsOverride,
+  onUpdate,
+  waitForBackground = false,
 } = {}) {
-  const [settings, { context, workspaces, projects: orcaProjects }, recentCheckouts, sshConfigAliases] = await Promise.all([
+  const [settings, { entries: sshConfigEntries }] = await Promise.all([
     settingsOverride ? Promise.resolve(settingsOverride) : readPluginSettings(orca),
-    readOrcaWorkspaceState(orca),
-    readRecentCheckouts(orca?.storage),
-    readExactSshConfigAliases(sshConfigPath),
+    readSshConfigEntries(sshConfigPath),
+  ]);
+  const { map: sshHostMap } = parseSshHostMap(settings.sshHostMap);
+  const sshConfigAliases = sshConfigEntries.map(entry => entry.alias);
+  const settingsKey = JSON.stringify([
+    orcaCli,
+    settings.remoteDiscovery,
+    settings.scanNestedRepos,
+    [...sshHostMap.entries()].sort(),
+    [...sshConfigAliases].sort(),
   ]);
 
-  const { map: sshHostMap } = parseSshHostMap(settings.sshHostMap);
+  const loadRemoteDiscovery = async () => {
+    const serverAliases = sshConfigEntries.filter(entry => !entry.isGitHost).map(entry => entry.alias);
+    const [envMatchInfos, sshGByAlias] = await Promise.all([
+      listEnvironmentMatchInfos({ orcaCli, runCli, forceRefresh }),
+      resolveSshConfigDetails(serverAliases, { ...(runSshG ? { runSshG } : {}) }),
+    ]);
+    return {
+      envMatchInfos,
+      sshGByAlias,
+      discovery: await discoverRemoteHostsAndRepos({
+        orcaCli,
+        runCli,
+        sshHostMap,
+        sshConfigEntries,
+        sshGByAlias,
+        envMatchInfos,
+        forceRefresh,
+      }),
+    };
+  };
+
+  const runFullDiscovery = async () => {
+    const [{ context, workspaces, projects: orcaProjects }, recentCheckouts] = await Promise.all([
+      readOrcaWorkspaceState(orca),
+      readRecentCheckouts(orca?.storage),
+    ]);
+
+    const { localCandidates, folderPathsToScan } = collectLocalCandidates({
+      context,
+      workspaces,
+      orcaProjects,
+      recentCheckouts,
+    });
+
+    if (settings.scanNestedRepos && folderPathsToScan.size) {
+      const nestedGroups = await Promise.all([...folderPathsToScan].map(folderPath => scanNestedGitRepos(folderPath)));
+      for (const group of nestedGroups) {
+        for (const repo of group) {
+          addNestedCandidate(localCandidates, repo);
+        }
+      }
+    }
+
+    const [resolvedLocal, remoteBundle] = await Promise.all([
+      Promise.all(localCandidates.map(candidate => resolveLocalRepo(candidate, git))),
+      settings.remoteDiscovery
+        ? loadRemoteDiscovery()
+        : Promise.resolve({ envMatchInfos: new Map(), sshGByAlias: new Map(), discovery: { hosts: [], projects: [], warning: null } }),
+    ]);
+
+    const payload = assembleProjectsPayload({
+      resolvedLocal,
+      remoteDiscovery: remoteBundle.discovery,
+      orcaProjects,
+      workspaces,
+      sshHostMap,
+      sshConfigEntries,
+      sshGByAlias: remoteBundle.sshGByAlias,
+      envMatchInfos: remoteBundle.envMatchInfos,
+      settings,
+    });
+    const saved = await writeProjectsSnapshot(orca?.storage, payload, settingsKey);
+    return { ...saved, stale: false, refreshing: false, discoveringRemote: false };
+  };
+
+  // Stale-while-revalidate when background updates are supported and refresh is not forced.
+  if (!forceRefresh && typeof onUpdate === 'function') {
+    const existingSnapshot = await readProjectsSnapshot(orca?.storage);
+    if (existingSnapshot) {
+      const isFresh = snapshotCache.settingsKey === settingsKey
+        && typeof existingSnapshot.updatedAt === 'number'
+        && (Date.now() - existingSnapshot.updatedAt) < REMOTE_CACHE_TTL_MS;
+      if (isFresh) {
+        return { ...existingSnapshot, stale: false, refreshing: false, discoveringRemote: false };
+      }
+
+      if (!backgroundRefreshPromise) {
+        backgroundRefreshPromise = runFullDiscovery()
+          .then(fresh => {
+            onUpdate(fresh);
+            return fresh;
+          })
+          .catch(() => null)
+          .finally(() => {
+            backgroundRefreshPromise = null;
+          });
+      }
+      if (waitForBackground) await backgroundRefreshPromise;
+      return { ...existingSnapshot, stale: true, refreshing: true, discoveringRemote: false };
+    }
+
+    // Cold start with no snapshot: return local repositories quickly and discover remotes in background.
+    if (settings.remoteDiscovery) {
+      const [{ context, workspaces, projects: orcaProjects }, recentCheckouts] = await Promise.all([
+        readOrcaWorkspaceState(orca),
+        readRecentCheckouts(orca?.storage),
+      ]);
+      const { localCandidates, folderPathsToScan } = collectLocalCandidates({
+        context,
+        workspaces,
+        orcaProjects,
+        recentCheckouts,
+      });
+      if (settings.scanNestedRepos && folderPathsToScan.size) {
+        const nestedGroups = await Promise.all([...folderPathsToScan].map(folderPath => scanNestedGitRepos(folderPath)));
+        for (const group of nestedGroups) {
+          for (const repo of group) addNestedCandidate(localCandidates, repo);
+        }
+      }
+      const resolvedLocal = await Promise.all(localCandidates.map(candidate => resolveLocalRepo(candidate, git)));
+      const localOnly = assembleProjectsPayload({
+        resolvedLocal,
+        remoteDiscovery: { hosts: [], projects: [], warning: null },
+        orcaProjects,
+        workspaces,
+        sshHostMap,
+        sshConfigEntries,
+        sshGByAlias: new Map(),
+        envMatchInfos: new Map(),
+        settings,
+      });
+
+      if (!backgroundRefreshPromise) {
+        backgroundRefreshPromise = loadRemoteDiscovery()
+          .then(async remoteBundle => {
+            const full = assembleProjectsPayload({
+              resolvedLocal,
+              remoteDiscovery: remoteBundle.discovery,
+              orcaProjects,
+              workspaces,
+              sshHostMap,
+              sshConfigEntries,
+              sshGByAlias: remoteBundle.sshGByAlias,
+              envMatchInfos: remoteBundle.envMatchInfos,
+              settings,
+            });
+            const saved = await writeProjectsSnapshot(orca?.storage, full, settingsKey);
+            const result = { ...saved, stale: false, refreshing: false, discoveringRemote: false };
+            onUpdate(result);
+            return result;
+          })
+          .catch(() => {
+            onUpdate({ ...localOnly, updatedAt: Date.now(), stale: false, refreshing: false, discoveringRemote: false });
+            return null;
+          })
+          .finally(() => {
+            backgroundRefreshPromise = null;
+          });
+      }
+      if (waitForBackground) await backgroundRefreshPromise;
+      return { ...localOnly, updatedAt: Date.now(), stale: false, refreshing: true, discoveringRemote: true };
+    }
+  }
+
+  return runFullDiscovery();
+}
+
+function collectLocalCandidates({ context, workspaces, orcaProjects, recentCheckouts }) {
   const projectNamesById = new Map();
   for (const project of orcaProjects) {
     if (project.id && project.name) projectNamesById.set(project.id, project.name);
@@ -527,37 +778,34 @@ export async function listOrcaProjects(orca, {
     addLocalCandidate(path);
   }
 
-  // Scan nested git repositories inside local folder workspaces when enabled.
-  if (settings.scanNestedRepos && folderPathsToScan.size) {
-    const nestedGroups = await Promise.all([...folderPathsToScan].map(folderPath => scanNestedGitRepos(folderPath)));
-    for (const group of nestedGroups) {
-      for (const repo of group) {
-        addLocalCandidate(repo.path, {
-          projectId: `nested:${repo.canonicalPath}`,
-          projectName: repo.label,
-          shortName: repo.relPath || repo.shortName,
-          label: repo.label,
-          folderGroup: repo.folderName,
-          folderPath: repo.folderPath,
-          relPath: repo.relPath,
-        });
-      }
-    }
-  }
+  return { localCandidates, folderPathsToScan };
+}
 
-  const [resolvedLocal, remoteDiscovery] = await Promise.all([
-    Promise.all(localCandidates.map(candidate => resolveLocalRepo(candidate, git))),
-    settings.remoteDiscovery
-      ? discoverRemoteHostsAndRepos({
-        orcaCli,
-        runCli,
-        sshHostMap,
-        sshConfigAliases,
-        forceRefresh,
-      })
-      : Promise.resolve({ hosts: [], projects: [], warning: null }),
-  ]);
+function addNestedCandidate(localCandidates, repo) {
+  if (localCandidates.some(item => item.path === repo.path)) return;
+  localCandidates.push({
+    path: repo.path,
+    projectId: `nested:${repo.canonicalPath}`,
+    projectName: repo.label,
+    shortName: repo.relPath || repo.shortName,
+    label: repo.label,
+    folderGroup: repo.folderName,
+    folderPath: repo.folderPath,
+    relPath: repo.relPath,
+  });
+}
 
+function assembleProjectsPayload({
+  resolvedLocal,
+  remoteDiscovery,
+  orcaProjects,
+  workspaces,
+  sshHostMap,
+  sshConfigEntries = [],
+  sshGByAlias = new Map(),
+  envMatchInfos = new Map(),
+  settings,
+}) {
   const projects = [];
   const seenRepos = new Set();
   for (const project of resolvedLocal) {
@@ -566,14 +814,20 @@ export async function listOrcaProjects(orca, {
     projects.push(project);
   }
 
-  // Include non-local projects/workspaces surfaced directly by orca.host.call (without dropping them).
   const hostRemoteRepos = new Map();
   for (const project of orcaProjects) {
     if (project.hidden || isLocalHost(project.hostId) || project.kind === 'folder') continue;
     const hostName = String(project.hostId).replace(/^ssh:/, '');
     const uri = encodeRemoteCheckout(hostName, project.path);
     if (seenRepos.has(uri) || hostRemoteRepos.has(uri)) continue;
-    const sshAlias = resolveSshAlias(hostName, sshHostMap, sshConfigAliases);
+    const resolved = resolveAutoSshAlias({
+      envName: hostName,
+      envInfo: envMatchInfos.get(hostName) || null,
+      entries: sshConfigEntries,
+      sshGByAlias,
+      explicitMap: sshHostMap,
+    });
+    const sshAlias = resolved.alias;
     const shortName = project.name || basename(project.path);
     const label = `[${hostName}] ${shortName}`;
     hostRemoteRepos.set(uri, {
@@ -585,6 +839,7 @@ export async function listOrcaProjects(orca, {
       hostName,
       hostKind: String(project.hostId).startsWith('ssh:') ? 'ssh' : 'environment',
       sshAlias,
+      sshSource: resolved.source,
       remoteReady: Boolean(sshAlias),
       sshReady: Boolean(sshAlias),
       folderGroup: null,
@@ -594,6 +849,7 @@ export async function listOrcaProjects(orca, {
         hostName,
         hostKind: String(project.hostId).startsWith('ssh:') ? 'ssh' : 'environment',
         sshAlias,
+        sshSource: resolved.source,
         remoteReady: Boolean(sshAlias),
         sshReady: Boolean(sshAlias),
       }],
@@ -605,7 +861,14 @@ export async function listOrcaProjects(orca, {
     const hostName = String(workspace.hostId).replace(/^ssh:/, '');
     const uri = encodeRemoteCheckout(hostName, workspace.path);
     if (seenRepos.has(uri) || hostRemoteRepos.has(uri)) continue;
-    const sshAlias = resolveSshAlias(hostName, sshHostMap, sshConfigAliases);
+    const resolved = resolveAutoSshAlias({
+      envName: hostName,
+      envInfo: envMatchInfos.get(hostName) || null,
+      entries: sshConfigEntries,
+      sshGByAlias,
+      explicitMap: sshHostMap,
+    });
+    const sshAlias = resolved.alias;
     const shortName = workspace.project || workspace.name || basename(workspace.path);
     const label = `[${hostName}] ${shortName}`;
     hostRemoteRepos.set(uri, {
@@ -617,6 +880,7 @@ export async function listOrcaProjects(orca, {
       hostName,
       hostKind: String(workspace.hostId).startsWith('ssh:') ? 'ssh' : 'environment',
       sshAlias,
+      sshSource: resolved.source,
       remoteReady: Boolean(sshAlias),
       sshReady: Boolean(sshAlias),
       folderGroup: null,
@@ -626,6 +890,7 @@ export async function listOrcaProjects(orca, {
         hostName,
         hostKind: String(workspace.hostId).startsWith('ssh:') ? 'ssh' : 'environment',
         sshAlias,
+        sshSource: resolved.source,
         remoteReady: Boolean(sshAlias),
         sshReady: Boolean(sshAlias),
       }],
