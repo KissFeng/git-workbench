@@ -36,10 +36,10 @@ Pass `--codex`, `--antigravity`, `--all`, or `--ref <tag>` to override auto-dete
 
 ### Manual install
 
-**Codex desktop** (from GitHub [v0.11.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.11.0)):
+**Codex desktop** (from GitHub [v0.11.1](https://github.com/KissFeng/git-workbench/releases/tag/v0.11.1)):
 
 ```sh
-codex plugin marketplace add KissFeng/git-workbench --ref v0.11.0
+codex plugin marketplace add KissFeng/git-workbench --ref v0.11.1
 codex plugin add codex-git-workbench@kissfeng-git-tools
 ```
 

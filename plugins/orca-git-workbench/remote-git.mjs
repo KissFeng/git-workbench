@@ -341,6 +341,62 @@ async function invokeSshManaged(alias, remoteCommand, options = {}) {
   });
 }
 
+export async function scanRemoteNestedGitRepos({
+  sshAlias,
+  folderPath,
+  maxDepth = 2,
+  maxRepos = 50,
+  runSsh = defaultRunSsh,
+  timeout = 8_000,
+} = {}) {
+  if (!isValidSshAlias(sshAlias)) return [];
+  if (typeof folderPath !== 'string' || !folderPath.startsWith('/') || /[\x00-\x1f\x7f]/.test(folderPath)) {
+    return [];
+  }
+  const normalizedRoot = folderPath.length > 1 ? folderPath.replace(/\/+$/, '') : folderPath;
+  const findExpr = `find "$root" -mindepth 1 -maxdepth ${Math.max(1, Math.min(Number(maxDepth) || 2, 3))} -type d \\( -name '.*' -o -name node_modules -o -name dist -o -name build -o -name target -o -name .venv -o -name venv -o -name __pycache__ -o -name vendor -o -name .next -o -name .cache -o -name .turbo -o -name .output -o -name .nuxt -o -name .orca -o -name .pytest_cache -o -name .mypy_cache \\) -prune -o -type d -exec sh -c '`;
+  const cmd = [
+    `root=${shellQuote(normalizedRoot)}`,
+    '[ -d "$root" ] || exit 0',
+    findExpr,
+    '  for child do',
+    '    [ -e "$child/.git" ] || continue',
+    '    branch=$(LC_ALL=C GIT_OPTIONAL_LOCKS=0 git --no-optional-locks -C "$child" symbolic-ref --short -q HEAD 2>/dev/null || LC_ALL=C GIT_OPTIONAL_LOCKS=0 git --no-optional-locks -C "$child" rev-parse --short HEAD 2>/dev/null || true)',
+    '    printf "%s\\0%s\\0" "$child" "$branch"',
+    '  done',
+    '\' sh {} +',
+  ].join('\n');
+
+  try {
+    const { stdout } = await invokeSshManaged(sshAlias, cmd, {
+      runSsh,
+      timeout,
+      connectTimeout: 4,
+    });
+    const fields = String(stdout || '').split('\0');
+    const found = [];
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const repoPath = fields[i];
+      const branch = fields[i + 1].trim();
+      if (!repoPath || !repoPath.startsWith(normalizedRoot + '/')) continue;
+      const relPath = repoPath.slice(normalizedRoot.length + 1);
+      if (!relPath) continue;
+      found.push({ path: repoPath, relPath, branch });
+    }
+    found.sort((a, b) => a.relPath.localeCompare(b.relPath));
+    // Skip repos nested inside another discovered git repo (matching local scanNestedGitRepos).
+    const filtered = [];
+    for (const item of found) {
+      if (filtered.length >= maxRepos) break;
+      if (filtered.some(parent => item.path.startsWith(parent.path + '/'))) continue;
+      filtered.push(item);
+    }
+    return filtered;
+  } catch {
+    return [];
+  }
+}
+
 export async function testSshConnection({
   alias,
   remotePath = '',

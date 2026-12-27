@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.1
+
+- Fix remote discovery parity between local and paired Orca environments: exclude `kind: "folder"` workspaces even when `worktree ps` reports `workspaceKind: "git"`, preventing non-Git folders from failing with `not a git repository`.
+- Scan nested Git repositories (up to 2 levels deep, cached for 60s) inside remote folder workspaces over SSH when an alias is configured, and preserve `folderGroup` for remote hosts so folder groups render identically across machines.
+
 ## 0.11.0
 
 - Add stale-while-revalidate repository snapshot persistence (`projectsSnapshot` in `orca.storage`, 45s snapshot TTL) plus independent `lasting(60s)` caches for `host list`, `environment list`, and per-environment repo/worktree queries, with progressive cold-start loading via `projects.updated`.

@@ -9,6 +9,7 @@ import vm from 'node:vm';
 import activate, { deactivate, handleOrcaToolCall, handleSshCandidates, sanitizeError } from '../plugins/orca-git-workbench/main.mjs';
 import {
   clearRemoteDiscoveryCache,
+  discoverRemoteHostsAndRepos,
   listOrcaProjects,
   PROJECTS_SNAPSHOT_KEY,
   RECENT_CHECKOUTS_KEY,
@@ -1551,4 +1552,96 @@ test('parseRemotePathMarker extracts safe PATH ignoring shell startup noise', ()
   assert.equal(parseRemotePathMarker('no marker here'), null);
   assert.equal(parseRemotePathMarker('<gw-path>bad\npath</gw-path>'), null);
   assert.equal(parseRemotePathMarker('<gw-path>   </gw-path>'), null);
+});
+
+test('remote discovery excludes folder repos reported as git in worktree ps and scans nested repos over SSH', async () => {
+  clearRemoteDiscoveryCache();
+  const runCli = async (_bin, args) => {
+    const key = args.join(' ');
+    if (key === 'host list --json') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { hosts: [{ kind: 'environment', name: 'remote-mac', id: 'env-mac', platform: 'darwin' }] },
+        }),
+      };
+    }
+    if (key === 'repo list --environment remote-mac --json') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            repos: [
+              { id: 'r-home', path: '/srv/home-folder', displayName: 'Home', kind: 'folder' },
+              { id: 'r-bundle', path: '/srv/bundle', displayName: 'bundle-dir', kind: 'folder' },
+              { id: 'r-app', path: '/srv/app-repo', displayName: 'app-repo', kind: 'git' },
+            ],
+          },
+        }),
+      };
+    }
+    if (key === 'worktree ps --environment remote-mac --json') {
+      // Simulate Orca reporting workspaceKind: 'git' for folder repos.
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            worktrees: [
+              { workspaceKind: 'git', repo: 'Home', repoId: 'r-home', path: '/srv/home-folder', branch: '', isArchived: false },
+              { workspaceKind: 'git', repo: 'bundle-dir', repoId: 'r-bundle', path: '/srv/bundle', branch: '', isArchived: false },
+              { workspaceKind: 'git', repo: 'app-repo', repoId: 'r-app', path: '/srv/app-repo', branch: 'refs/heads/main', isArchived: false },
+            ],
+          },
+        }),
+      };
+    }
+    throw new Error(`Unexpected CLI: ${key}`);
+  };
+
+  const runSsh = async (_alias, cmd) => {
+    if (cmd.includes('/srv/bundle')) {
+      return { stdout: '/srv/bundle/svc-a\x00master\x00/srv/bundle/svc-b\x00main\x00' };
+    }
+    return { stdout: '' };
+  };
+
+  // 1. With SSH alias ready: folder repos are excluded as bare Git entries, nested repos are expanded with folderGroup.
+  const ready = await discoverRemoteHostsAndRepos({
+    runCli,
+    runSsh,
+    sshHostMap: new Map([['remote-mac', 'remote-mac-ssh']]),
+    scanNestedRepos: true,
+    forceRefresh: true,
+  });
+  const readyNames = ready.projects.map(item => item.shortName).sort();
+  assert.deepEqual(readyNames, ['app-repo', 'svc-a', 'svc-b']);
+  const svcA = ready.projects.find(item => item.shortName === 'svc-a');
+  assert.equal(svcA.folderGroup, 'bundle-dir');
+  assert.equal(svcA.checkouts[0].branch, 'master');
+
+  // 2. Without SSH alias: folder repos are still excluded so clicking never fails with "not a git repository".
+  clearRemoteDiscoveryCache();
+  const unmapped = await discoverRemoteHostsAndRepos({
+    runCli,
+    sshHostMap: new Map(),
+    scanNestedRepos: true,
+    forceRefresh: true,
+  });
+  assert.deepEqual(unmapped.projects.map(item => item.shortName), ['app-repo']);
+
+  // 3. UI model preserves folderGroup on remote hosts identically to local hosts.
+  const uiModelSource = await readFile(join(repoRoot, 'plugins', 'orca-git-workbench', 'ui-model.js'), 'utf8');
+  const sandbox = {};
+  vm.runInNewContext(uiModelSource, sandbox);
+  const groups = sandbox.OrcaUiModel.buildDeviceGroups({
+    entries: ready.projects.map(p => ({ checkoutPath: p.path, label: p.label, current: false, projectMeta: p })),
+    locale: 'zh-CN',
+  });
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].hostName, 'remote-mac');
+  assert.equal(groups[0].folders.length, 1);
+  assert.equal(groups[0].folders[0].name, 'bundle-dir');
+  assert.equal(groups[0].folders[0].count, 2);
+  assert.equal(groups[0].standalone.length, 1);
+  assert.equal(groups[0].standalone[0].meta.shortName, 'app-repo');
 });

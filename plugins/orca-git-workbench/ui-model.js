@@ -77,7 +77,7 @@
           : Boolean(projectMeta?.sshAlias);
 
     let shortName = projectMeta?.shortName || '';
-    let folderGroup = isLocal ? (projectMeta?.folderGroup || null) : null;
+    let folderGroup = projectMeta?.folderGroup || null;
 
     if (!shortName) {
       if (!isLocal) {
