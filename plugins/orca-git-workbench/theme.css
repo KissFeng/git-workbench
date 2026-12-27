@@ -1,0 +1,411 @@
+/* Map Git Workbench palette and font tokens onto Orca host CSS variables. */
+:root {
+  --background: var(--orca-background, light-dark(#fbfcfd, #141619));
+  font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+:root.light { color-scheme: light; }
+:root.dark { color-scheme: dark; }
+
+body, .sc-app, #action-dialog {
+  --bg: var(--orca-background, light-dark(#fbfcfd, #141619));
+  --surface: var(--orca-card, light-dark(#ffffff, #17191d));
+  --sidebar: var(--orca-muted, light-dark(#f6f8fa, #1b1e22));
+  --text: var(--orca-foreground, light-dark(#232b33, #e5e9ef));
+  --muted: var(--orca-muted-foreground, light-dark(#65717f, #9aa5b3));
+  --faint: color-mix(in srgb, var(--muted) 72%, var(--bg));
+  --border: var(--orca-border, light-dark(#e1e6ec, #2c3239));
+  --hover: var(--orca-accent, light-dark(#edf1f5, #252b32));
+  --accent: light-dark(#19704f, #8ce0b9);
+  --selected: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  --selection: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  --added: light-dark(#edf8f1, #1e3228);
+  --removed: light-dark(#fcf0f1, #39252a);
+  --focus-border: var(--orca-ring, color-mix(in srgb, var(--border) 70%, var(--muted)));
+  --orca-warn-bg: light-dark(#fff8e6, #2d2515);
+  --orca-warn-border: light-dark(#e8c97a, #6c5523);
+  --orca-warn-fg: light-dark(#7a5410, #f2cf7e);
+  --orca-ready-dot: light-dark(#19704f, #5fd3a1);
+  --orca-ssh-dot: light-dark(#1d6fa5, #6bc2ff);
+  --orca-missing-dot: light-dark(#b37b16, #e5b75a);
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.sc-code,
+.sc-branch-pill,
+.sc-checkout-path,
+.sc-file-heading strong,
+.sc-commit-text,
+code,
+kbd {
+  font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+/* Keep feedback banners in normal document flow so they never overlap Repositories. */
+.sc-workspace-feedback {
+  position: static !important;
+  inset: auto !important;
+  width: 100% !important;
+  flex: 0 0 auto;
+  z-index: auto !important;
+  pointer-events: auto !important;
+  padding: 0;
+}
+.sc-workspace-feedback > p {
+  margin: 4px 6px !important;
+  padding: 6px 8px !important;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 108px;
+  overflow: auto;
+}
+.sc-workspace-feedback .sc-workspace-error {
+  border: 1px solid color-mix(in srgb, light-dark(#a42538, #ff9eac) 35%, var(--border));
+  position: relative;
+  padding-right: 26px !important;
+}
+.sc-workspace-feedback .sc-action-message {
+  white-space: normal;
+  max-height: 52px;
+}
+.sc-workspace-feedback .sc-action-message:empty,
+.sc-workspace-feedback .sc-workspace-error:not([hidden]) + .sc-action-message {
+  display: none;
+}
+
+.orca-error-close {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 1;
+  color: inherit;
+  opacity: 0.72;
+}
+.orca-error-close:hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+/* Calm amber setup notice for remote environments without an SSH alias. */
+.orca-ssh-notice {
+  margin: 6px 6px 2px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--orca-warn-border);
+  background: var(--orca-warn-bg);
+  color: var(--orca-warn-fg);
+  font-size: 11.5px;
+  line-height: 1.45;
+  flex: 0 0 auto;
+}
+.orca-ssh-notice-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+.orca-ssh-notice-title {
+  font-weight: 600;
+  color: var(--orca-warn-fg);
+  overflow-wrap: anywhere;
+}
+.orca-ssh-notice-close {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 4px;
+  color: var(--orca-warn-fg);
+  opacity: 0.72;
+  font-size: 14px;
+  line-height: 1;
+}
+.orca-ssh-notice-close:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--orca-warn-fg) 14%, transparent);
+}
+.orca-ssh-notice-detail {
+  margin: 4px 0 6px;
+  color: var(--text);
+  opacity: 0.88;
+  overflow-wrap: anywhere;
+}
+.orca-ssh-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.orca-ssh-notice-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--orca-warn-border) 75%, transparent);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  color: var(--text);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orca-ssh-notice-copy {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--orca-warn-border);
+  background: color-mix(in srgb, var(--surface) 80%, transparent);
+  color: var(--orca-warn-fg);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.orca-ssh-notice-copy:hover {
+  background: color-mix(in srgb, var(--orca-warn-fg) 14%, var(--surface));
+}
+
+/* Top device filter pill bar (visible when 2+ hosts are discovered). */
+.sc-repositories[data-collapsed="true"] .orca-host-filter {
+  display: none !important;
+}
+.orca-host-filter {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  flex: 0 0 auto;
+}
+.orca-host-filter::-webkit-scrollbar {
+  display: none;
+}
+.orca-host-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  min-height: 21px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+  transition: background 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
+}
+.orca-host-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.orca-host-pill[aria-pressed="true"] {
+  background: var(--selection);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent);
+  font-weight: 600;
+}
+.orca-host-pill-count {
+  font-size: 10px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Grouped repository layout: Device -> Optional Folder -> Repo -> Worktree. */
+.sc-scm-split:not([data-resized]) .sc-repo-list {
+  max-height: min(34vh, 290px);
+}
+.orca-device-group {
+  margin-bottom: 2px;
+}
+.orca-device-group + .orca-device-group {
+  margin-top: 4px;
+  padding-top: 3px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.orca-device-header,
+.orca-folder-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  text-align: left;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+.orca-device-header:hover,
+.orca-folder-header:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.orca-disclosure-arrow {
+  flex: 0 0 12px;
+  width: 12px;
+  height: 12px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.85;
+  transition: transform 130ms ease-out;
+}
+.orca-device-header[aria-expanded="false"] .orca-disclosure-arrow,
+.orca-folder-header[aria-expanded="false"] .orca-disclosure-arrow {
+  transform: rotate(-90deg);
+}
+.orca-device-name,
+.orca-folder-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orca-device-name {
+  color: var(--text);
+  font-weight: 600;
+}
+.orca-device-meta {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.orca-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 6px;
+}
+.orca-status-dot[data-tone="local"] {
+  background: var(--orca-ready-dot);
+}
+.orca-status-dot[data-tone="ready"] {
+  background: var(--orca-ssh-dot);
+}
+.orca-status-dot[data-tone="missing"] {
+  background: var(--orca-missing-dot);
+}
+.orca-status-badge {
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+}
+.orca-status-badge[data-tone="ready"] {
+  color: var(--orca-ssh-dot);
+  background: color-mix(in srgb, var(--orca-ssh-dot) 14%, transparent);
+}
+.orca-status-badge[data-tone="missing"] {
+  color: var(--orca-warn-fg);
+  background: var(--orca-warn-bg);
+  border: 1px solid color-mix(in srgb, var(--orca-warn-border) 70%, transparent);
+}
+.orca-group-count {
+  min-width: 14px;
+  text-align: right;
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.orca-device-body {
+  padding-inline-start: 6px;
+}
+/* Subtle loading state while initial repository discovery is in flight. */
+.sc-repositories[data-collapsed="true"] .orca-loading-hint {
+  display: none !important;
+}
+.orca-loading-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  pointer-events: none;
+  flex: 0 0 auto;
+}
+.orca-loading-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex: 0 0 6px;
+  animation: orca-pulse 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .orca-loading-dot {
+    animation: none;
+  }
+}
+@keyframes orca-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.orca-folder-group {
+  margin-top: 1px;
+}
+.orca-folder-header {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  opacity: 0.9;
+  padding-inline: 4px 6px;
+  min-height: 25px;
+}
+.orca-folder-body {
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  margin-inline-start: 9px;
+}
+.orca-device-body .sc-repo-row {
+  min-width: 0;
+}
+.orca-device-body .sc-repo-select {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.orca-device-body .sc-repo-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orca-device-body .sc-repo-branch {
+  flex: 0 1 auto;
+  max-width: 36%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-repo-row[data-orca-unconfigured="true"] .sc-repo-select svg {
+  color: var(--orca-missing-dot);
+}
+.sc-repo-row[data-orca-unconfigured="true"] .sc-repo-name {
+  opacity: 0.9;
+}

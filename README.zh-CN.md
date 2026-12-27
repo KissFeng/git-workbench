@@ -36,10 +36,10 @@ irm https://raw.githubusercontent.com/KissFeng/git-workbench/main/install.ps1 | 
 
 ### 手动安装
 
-**Codex 桌面端**（从 GitHub 安装 [v0.9.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.9.0)）：
+**Codex 桌面端**（从 GitHub 安装 [v0.10.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.10.0)）：
 
 ```sh
-codex plugin marketplace add KissFeng/git-workbench --ref v0.9.0
+codex plugin marketplace add KissFeng/git-workbench --ref v0.10.0
 codex plugin add codex-git-workbench@kissfeng-git-tools
 ```
 
@@ -49,8 +49,21 @@ codex plugin add codex-git-workbench@kissfeng-git-tools
 npm run install:antigravity
 ```
 
+**Orca**（右侧栏插件，需要 Orca `>=1.4.291`）：
+
+```sh
+orca plugin install KissFeng/git-workbench
+```
+
+也可以从本地克隆目录安装（`orca plugin install /path/to/git-workbench`），或上架后从 Orca 社区插件目录安装。安装时 Orca 会提示确认 `trusted-worker` 执行权限与最小能力（`workspace:read`、`storage:own`、`settings:own`）。
+
 - 在 **Codex** 中，从面板选择器打开 **Git Workbench**。当前聊天关联 Git 工作目录时会自动选中对应工作副本。
 - 在 **Antigravity 2.0** 中，在右侧辅助面板打开 **Git Workbench**（可在 **Customizations → antigravity-git-workbench** 管理开关）。工作台会自动跟随当前对话工作区与宿主深浅主题。
+- 在 **Orca** 中，从右侧栏活动栏打开 **Git Workbench**。工作台会自动发现本机仓库（含 `folder` 工作区下最多 2 层的嵌套 Git 仓库）与通过 `orca` CLI 配对的远程 Orca 环境、跟随工作区切换、将最近打开的工作副本与面板偏好保存到插件存储，并适配 Orca 的深浅主题与界面语言。
+  - **Orca 设置项（`设置 → 插件 → Git Workbench`）：**
+    - `remoteDiscovery`（默认 `true`）：自动通过 `orca` CLI 发现配对 Orca 环境中的仓库与工作树。
+    - `scanNestedRepos`（默认 `true`）：自动扫描本机 `folder` 工作区下最多 2 层目录中的嵌套 Git 仓库。
+    - `sshHostMap`（默认空）：配置环境名到 `~/.ssh/config` 中 `Host` 别名的映射（格式 `env-a=ssh-alias-a,env-b=ssh-alias-b` 或 JSON `{"env-a":"ssh-alias-a"}`）。若 `~/.ssh/config` 存在完全同名别名会自动匹配；未配置别名的远程环境仍正常展示仓库列表，并在点击时提示配置方法。
 
 也可以从仓库选择器查找已保存的项目和工作树，或打开其他工作副本。
 

@@ -36,10 +36,10 @@ Pass `--codex`, `--antigravity`, `--all`, or `--ref <tag>` to override auto-dete
 
 ### Manual install
 
-**Codex desktop** (from GitHub [v0.9.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.9.0)):
+**Codex desktop** (from GitHub [v0.10.0](https://github.com/KissFeng/git-workbench/releases/tag/v0.10.0)):
 
 ```sh
-codex plugin marketplace add KissFeng/git-workbench --ref v0.9.0
+codex plugin marketplace add KissFeng/git-workbench --ref v0.10.0
 codex plugin add codex-git-workbench@kissfeng-git-tools
 ```
 
@@ -49,8 +49,21 @@ codex plugin add codex-git-workbench@kissfeng-git-tools
 npm run install:antigravity
 ```
 
+**Orca** (right-sidebar plugin; requires Orca `>=1.4.291`):
+
+```sh
+orca plugin install KissFeng/git-workbench
+```
+
+You can also install from a local clone (`orca plugin install /path/to/git-workbench`) or the Orca community plugin directory once published. Orca will prompt you to approve the plugin's `trusted-worker` execution and minimal capabilities (`workspace:read`, `storage:own`, `settings:own`).
+
 - In **Codex**, open **Git Workbench** from the panel picker. When Codex provides a chat with a Git working directory, the workbench selects that checkout.
 - In **Antigravity 2.0**, open **Git Workbench** from the right auxiliary pane (manage it in **Customizations → antigravity-git-workbench**). The workbench automatically tracks the active conversation's workspace and follows the host light/dark theme.
+- In **Orca**, open **Git Workbench** from the right-sidebar activity bar. The workbench discovers local repositories (including nested Git repos up to 2 levels under folder workspaces) and paired remote Orca environments via `orca` CLI, tracks workspace switches, stores recent checkouts and panel preferences in plugin storage, and follows Orca's theme and UI locale.
+  - **Orca settings (`Settings → Plugins → Git Workbench`):**
+    - `remoteDiscovery` (default `true`): discover repositories and worktrees across paired Orca environments.
+    - `scanNestedRepos` (default `true`): scan up to 2 directory levels inside local folder workspaces for nested Git repositories.
+    - `sshHostMap` (default empty): map environment names to `~/.ssh/config` `Host` aliases (format `env-a=ssh-alias-a,env-b=ssh-alias-b` or JSON `{"env-a":"ssh-alias-a"}`). Exact alias matches in `~/.ssh/config` are detected automatically; unmapped remote environments still show their repository list and display setup guidance when opened.
 
 You can look up saved projects and worktrees or open another checkout from the repository picker.
 

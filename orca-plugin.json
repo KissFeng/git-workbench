@@ -1,0 +1,72 @@
+{
+  "manifestVersion": 2,
+  "id": "git-workbench",
+  "name": "Git Workbench",
+  "version": "0.10.0",
+  "description": "Local and multi-host Git workbench in Orca's right sidebar: discover repositories across local folders and paired Orca hosts, review diffs, stage hunks or lines, and manage commits, branches, stashes, conflicts, and worktrees.",
+  "author": {
+    "name": "KissFeng",
+    "url": "https://github.com/KissFeng"
+  },
+  "repository": "https://github.com/KissFeng/git-workbench",
+  "homepage": "https://github.com/KissFeng/git-workbench",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "plugins/orca-git-workbench/main.mjs",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "workbench",
+        "title": "Git Workbench",
+        "icon": "branch",
+        "entry": "plugins/orca-git-workbench/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "remoteDiscovery",
+        "title": "Discover remote Orca hosts",
+        "description": "Automatically query paired Orca environments via the orca CLI to list repositories and worktrees from other machines.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "scanNestedRepos",
+        "title": "Scan nested Git repositories",
+        "description": "Scan up to two directory levels inside local folder workspaces to discover nested Git checkouts.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "sshHostMap",
+        "title": "Environment SSH aliases",
+        "description": "Map Orca environment names to ~/.ssh/config Host aliases using env1=alias1,env2=alias2 or a JSON object {\"env1\":\"alias1\"}. Exact alias matches in ~/.ssh/config are detected automatically.",
+        "type": "string",
+        "default": "",
+        "placeholder": "env-a=ssh-alias-a,env-b=ssh-alias-b"
+      }
+    ]
+  }
+}

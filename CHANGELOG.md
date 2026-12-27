@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0
+
+- Add native Orca right-sidebar plugin support (`orca-plugin.json` manifest format 2, `trusted-worker`, and a self-contained HTML panel built with `scripts/build-orca-panel.mjs`).
+- Discover repositories across local Orca projects, nested Git checkouts inside local folder workspaces (up to 2 levels deep), and paired remote Orca environments via `orca host list` / `repo list` / `worktree ps` (with 10s caching and manual refresh bypass).
+- Add safe SSH-backed remote Git execution (`remote-git.mjs`) using `BatchMode=yes`, `ConnectTimeout=5`, strict alias validation, and POSIX single-quote escaping, with `settings:own` controls (`remoteDiscovery`, `scanNestedRepos`, `sshHostMap`) and clear guidance when an environment has no SSH alias configured.
+- Follow active workspace switches via `workspace.changed`, adapt Orca theme tokens (`--orca-*`) and initial UI locale (`window.orca.locale`), open external links through `window.orca.shell.openExternal`, and persist recent checkouts and panel preferences in `orca.storage`.
+
 ## 0.9.0
 
 - Add native Antigravity 2.0 UI plugin support (Sidecar + right auxiliary pane) with automatic workspace tracking, host theme isolation, and local preference persistence.
