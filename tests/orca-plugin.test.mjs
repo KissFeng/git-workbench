@@ -1645,3 +1645,240 @@ test('remote discovery excludes folder repos reported as git in worktree ps and 
   assert.equal(groups[0].standalone.length, 1);
   assert.equal(groups[0].standalone[0].meta.shortName, 'app-repo');
 });
+
+test('bridge host filter keeps filtered-out device groups mounted so the filter bar never disappears', async () => {
+  const uiModelSource = await readFile(join(repoRoot, 'plugins', 'orca-git-workbench', 'ui-model.js'), 'utf8');
+  const bridgeSource = await readFile(join(repoRoot, 'plugins', 'orca-git-workbench', 'bridge.js'), 'utf8');
+
+  class MockClassList {
+    constructor(el) { this.el = el; }
+    get _set() { return new Set((this.el.className || '').split(/\s+/).filter(Boolean)); }
+    _save(set) { this.el.className = [...set].join(' '); }
+    add(...names) { const s = this._set; names.forEach(n => s.add(n)); this._save(s); }
+    remove(...names) { const s = this._set; names.forEach(n => s.delete(n)); this._save(s); }
+    contains(name) { return this._set.has(name); }
+  }
+
+  class MockEl {
+    constructor(tag = 'div') {
+      this.tagName = tag.toUpperCase();
+      this.id = '';
+      this.className = '';
+      this.classList = new MockClassList(this);
+      this.dataset = {};
+      this.attrs = {};
+      this.children = [];
+      this.parentElement = null;
+      this.hidden = false;
+      this.textContent = '';
+      this.title = '';
+      this.scrollTop = 0;
+      this.style = { colorScheme: '' };
+      this.listeners = new Map();
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.body || cur === doc.documentElement) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return this.attrs[k] ?? null; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    click() {
+      for (const fn of this.listeners.get('click') || []) fn({ target: this, stopPropagation() {} });
+    }
+    appendChild(child) {
+      if (child.tagName === '#FRAGMENT') {
+        for (const grand of [...child.children]) this.appendChild(grand);
+        child.children = [];
+        return child;
+      }
+      if (child.parentElement) {
+        const idx = child.parentElement.children.indexOf(child);
+        if (idx >= 0) child.parentElement.children.splice(idx, 1);
+      }
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    append(...nodes) { for (const n of nodes) this.appendChild(n); }
+    insertBefore(node, ref) {
+      if (!ref) return this.appendChild(node);
+      if (node.parentElement) {
+        const prev = node.parentElement.children.indexOf(node);
+        if (prev >= 0) node.parentElement.children.splice(prev, 1);
+      }
+      const idx = this.children.indexOf(ref);
+      node.parentElement = this;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+      return node;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      this.append(...nodes);
+    }
+    _matches(sel) {
+      if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));
+      if (sel.startsWith('#')) return this.id === sel.slice(1);
+      return this.tagName === sel.toUpperCase();
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = node => {
+        for (const c of node.children) {
+          if (c._matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const elementsById = new Map();
+  const makeId = (tag, id, cls = '') => {
+    const el = new MockEl(tag);
+    el.id = id;
+    el.className = cls;
+    elementsById.set(id, el);
+    return el;
+  };
+
+  const body = new MockEl('body');
+  const html = new MockEl('html');
+  html.appendChild(body);
+  const section = makeId('section', 'repositories-section', 'sc-repositories');
+  const regionBar = new MockEl('div');
+  regionBar.className = 'sc-region-bar';
+  const list = makeId('div', 'repository-list', 'sc-repo-list');
+  section.append(regionBar, list);
+  body.appendChild(section);
+
+  const doc = {
+    documentElement: html,
+    body,
+    readyState: 'complete',
+    getElementById: id => elementsById.get(id) || null,
+    createElement: tag => new MockEl(tag),
+    createDocumentFragment: () => new MockEl('#FRAGMENT'),
+    querySelector: sel => html.querySelector(sel),
+    addEventListener() {},
+  };
+
+  const makeRepoRow = (path, label) => {
+    const row = new MockEl('div');
+    row.className = 'sc-repo-row';
+    row.dataset.current = 'false';
+    const btn = new MockEl('button');
+    btn.className = 'sc-repo-select';
+    btn.dataset.focusKey = `repo:${path}`;
+    const name = new MockEl('span');
+    name.className = 'sc-repo-name';
+    name.textContent = label;
+    btn.appendChild(name);
+    row.appendChild(btn);
+    return row;
+  };
+
+  list.append(
+    makeRepoRow('/tmp/local-app', 'local-app'),
+    makeRepoRow('orca-remote://env-a/srv/alpha', '[env-a] alpha'),
+    makeRepoRow('orca-remote://env-b/srv/beta', '[env-b] beta'),
+  );
+
+  const storage = new Map([['repoUiState', { activeHostFilter: 'env-a', expandedDevices: ['local', 'env-a'], expandedFolders: [] }]]);
+  const pluginEvents = new Map();
+  const mockWindow = {
+    orca: {
+      locale: 'zh-CN',
+      on() { return { dispose() {} }; },
+      plugin: {
+        on(event, fn) { pluginEvents.set(event, fn); return { dispose() {} }; },
+        async request() { return { content: [], structuredContent: {} }; },
+      },
+      storage: {
+        async get(key) { return storage.has(key) ? storage.get(key) : null; },
+        async set(key, value) { storage.set(key, value); },
+      },
+    },
+  };
+
+  const observers = [];
+  class MockObserver {
+    constructor(cb) { this.cb = cb; observers.push(this); }
+    observe() {}
+    disconnect() {}
+  }
+
+  const sandbox = {
+    window: mockWindow,
+    document: doc,
+    MutationObserver: MockObserver,
+    queueMicrotask,
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(uiModelSource, sandbox);
+  vm.runInNewContext(bridgeSource, sandbox);
+
+  // Flush microtasks for installDomEnhancers() and loadRepoUiState().
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  const filterBar = doc.querySelector('#orca-host-filter');
+  assert.ok(filterBar, 'Filter bar should exist');
+  assert.equal(filterBar.hidden, false, 'Filter bar must stay visible when saved activeHostFilter points to one host');
+  const pillHosts = filterBar.querySelectorAll('.orca-host-pill').map(btn => btn.dataset.host);
+  assert.deepEqual(pillHosts, ['all', 'local', 'env-a', 'env-b']);
+
+  const groupsAfterLoad = list.querySelectorAll('.orca-device-group');
+  assert.equal(groupsAfterLoad.length, 3, 'All 3 device groups must remain mounted');
+  assert.equal(groupsAfterLoad.find(g => g.dataset.host === 'local').hidden, true);
+  assert.equal(groupsAfterLoad.find(g => g.dataset.host === 'env-a').hidden, false);
+  assert.equal(groupsAfterLoad.find(g => g.dataset.host === 'env-b').hidden, true);
+
+  // Simulate another push/re-grouping pass while env-a is active.
+  pluginEvents.get('projects.updated')?.({
+    projects: [
+      { path: '/tmp/local-app', label: 'local-app', hostName: 'local', hostKind: 'local', remoteReady: true, checkouts: [] },
+      { path: 'orca-remote://env-a/srv/alpha', label: '[env-a] alpha', hostName: 'env-a', hostKind: 'environment', remoteReady: true, checkouts: [] },
+      { path: 'orca-remote://env-b/srv/beta', label: '[env-b] beta', hostName: 'env-b', hostKind: 'environment', remoteReady: false, checkouts: [] },
+    ],
+    hosts: [
+      { name: 'local', kind: 'local', remoteReady: true },
+      { name: 'env-a', kind: 'environment', remoteReady: true },
+      { name: 'env-b', kind: 'environment', remoteReady: false },
+    ],
+    refreshing: false,
+    discoveringRemote: false,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  assert.equal(filterBar.hidden, false, 'Filter bar must remain visible after background sync');
+  assert.deepEqual(
+    filterBar.querySelectorAll('.orca-host-pill').map(btn => btn.dataset.host),
+    ['all', 'local', 'env-a', 'env-b'],
+  );
+
+  // Click "all" pill and verify all 3 devices become visible again.
+  filterBar.querySelectorAll('.orca-host-pill').find(btn => btn.dataset.host === 'all').click();
+  const groupsAfterAll = list.querySelectorAll('.orca-device-group');
+  assert.equal(groupsAfterAll.length, 3);
+  assert.equal(groupsAfterAll.every(g => g.hidden === false), true);
+  assert.equal(filterBar.hidden, false);
+});

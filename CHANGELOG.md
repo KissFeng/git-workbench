@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.2
+
+- Keep all device group nodes mounted in the Orca repository list and toggle `hidden` when filtering by host, preventing subsequent re-grouping passes (UI state load, `projects.updated`, language switch, or filter pill clicks) from dropping other hosts and hiding the device filter bar.
+- Preserve the active host filter in memory during background sync and guard late `repoUiState` storage reads against overwriting a newer user click.
+- Hide redundant top border on the first visible device group when leading groups are filtered out.
+
 ## 0.11.1
 
 - Fix remote discovery parity between local and paired Orca environments: exclude `kind: "folder"` workspaces even when `worktree ps` reports `workspaceKind: "git"`, preventing non-Git folders from failing with `not a git repository`.

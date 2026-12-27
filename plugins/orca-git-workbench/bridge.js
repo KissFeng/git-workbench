@@ -29,6 +29,7 @@
     ? uiModel.normalizeRepoUiState(null)
     : { activeHostFilter: 'all', expandedDevices: ['local'], expandedFolders: [], hasSavedDevices: false };
   let repoUiStateLoaded = false;
+  let repoUiStateDirty = false;
   let enhancingRepos = false;
   let handlingFeedback = false;
   let formattingHeading = false;
@@ -113,6 +114,7 @@
   }
 
   function saveRepoUiState() {
+    repoUiStateDirty = true;
     if (!orca.storage?.set) return;
     const payload = {
       activeHostFilter: repoUiState.activeHostFilter,
@@ -127,7 +129,7 @@
     repoUiStateLoaded = true;
     try {
       const saved = await orca.storage.get(REPO_UI_STATE_KEY);
-      if (saved && uiModel) {
+      if (saved && uiModel && !repoUiStateDirty) {
         repoUiState = uiModel.normalizeRepoUiState(saved);
         scheduleRepoGrouping();
       }
@@ -821,7 +823,7 @@
         expandedFolders: repoUiState.expandedFolders,
       });
 
-      if (repoUiState.activeHostFilter !== resolved.effectiveFilter) {
+      if (!isBackgroundSyncing && repoUiState.activeHostFilter !== resolved.effectiveFilter) {
         repoUiState.activeHostFilter = resolved.effectiveFilter;
       }
 
@@ -839,15 +841,28 @@
         return;
       }
 
-      for (const group of resolved.groups) {
+      // Keep every device group mounted in DOM and toggle `hidden` so subsequent
+      // re-grouping passes (or filter switches) never drop filtered-out hosts.
+      const allGroups = uiModel.resolveVisibleGroups({
+        groups,
+        activeHostFilter: 'all',
+        expandedDevices: repoUiState.expandedDevices,
+        expandedFolders: repoUiState.expandedFolders,
+      }).groups;
+
+      for (const group of allGroups) {
+        const matchesFilter = resolved.effectiveFilter === 'all' || group.hostName === resolved.effectiveFilter;
+        const isExpanded = resolved.effectiveFilter !== 'all' ? matchesFilter : group.expanded;
+
         const wrapper = document.createElement('div');
         wrapper.className = 'orca-device-group';
         wrapper.dataset.host = group.hostName;
+        wrapper.hidden = !matchesFilter;
 
         const header = document.createElement('button');
         header.type = 'button';
         header.className = 'orca-device-header';
-        header.setAttribute('aria-expanded', String(group.expanded));
+        header.setAttribute('aria-expanded', String(isExpanded));
 
         const arrow = document.createElement('span');
         arrow.className = 'orca-disclosure-arrow';
@@ -883,7 +898,7 @@
 
         const body = document.createElement('div');
         body.className = 'orca-device-body';
-        body.hidden = !group.expanded;
+        body.hidden = !isExpanded;
 
         header.addEventListener('click', () => {
           const nextExpanded = body.hidden;
